@@ -52,25 +52,25 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
     pf = pq.ParquetFile(parquet_path)
     available_cols = set(pf.schema_arrow.names)
 
-    sample_2026 = []
-    unique_years_seen = set()
-    check_cols = [c for c in ["gameDateTimeEst", "gameId"] if c in available_cols]
+    found_target_game = False
+    sample_game_ids = set()
+    id_cols = [c for c in ["gameId", "game_id", "GAME_ID", "seasonId", "season", "gameDateEst", "gameDate", "gameDateTimeEst"] if c in available_cols]
+    print("ID_AND_DATE_COLS:", id_cols, flush=True)
 
-    for b in pf.iter_batches(batch_size=100_000, columns=check_cols or None):
+    for b in pf.iter_batches(batch_size=100_000, columns=id_cols or None):
         bdf = b.to_pandas()
-        if "gameDateTimeEst" in bdf.columns and not bdf.empty:
-            s_raw = bdf["gameDateTimeEst"].astype(str)
-            m26 = s_raw.str.contains("2026", na=False)
-            if m26.any():
-                dt_26 = pd.to_datetime(bdf.loc[m26, "gameDateTimeEst"], errors="coerce").dropna()
-                if not dt_26.empty:
-                    unique_years_seen.update(dt_26.dt.strftime("%Y-%m").unique().tolist())
-                if len(sample_2026) < 10:
-                    cols_pick = [c for c in ["gameId", "gameDateTimeEst"] if c in bdf.columns]
-                    sample_2026.extend(bdf.loc[m26, cols_pick].head(10).to_dict("records"))
+        if "gameId" in bdf.columns and not bdf.empty:
+            g_str = bdf["gameId"].astype(str)
+            m_226 = g_str.str.startswith("226")
+            if m_226.any():
+                sample_game_ids.update(g_str.loc[m_226].head(10).tolist())
+            if (g_str == "22601230").any() and not found_target_game:
+                found_target_game = True
+                row_idx = g_str[g_str == "22601230"].index[0]
+                print("TARGET_22601230_ROW:", bdf.loc[row_idx].to_dict(), flush=True)
 
-    print("2026_YEAR_MONTHS:", sorted(unique_years_seen), flush=True)
-    print("SAMPLE_2026:", sample_2026[:10], flush=True)
+    print("SAMPLE_226_GAME_IDS:", sorted(sample_game_ids)[:15], flush=True)
+    print("FOUND_22601230:", found_target_game, flush=True)
 
     wanted_cols = [
         "gameId",
@@ -103,22 +103,20 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
     chunks = []
     for batch in pf.iter_batches(batch_size=100_000, columns=read_cols):
         sub = batch.to_pandas()
-        if sub.empty or "gameDateTimeEst" not in sub.columns or "gameId" not in sub.columns:
+        if sub.empty or "gameId" not in sub.columns:
             continue
 
-        dt_s = pd.to_datetime(sub["gameDateTimeEst"], errors="coerce")
-        # 2026-27 sezonu: Ağustos 2026 ve sonrası (veya 2027 ilk yarısı)
-        m = dt_s.notna() & sub["gameId"].notna() & (
-            ((dt_s.dt.year == 2026) & (dt_s.dt.month >= 8))
-            | ((dt_s.dt.year == 2027) & (dt_s.dt.month <= 7))
-        )
+        g_str = sub["gameId"].astype(str)
+        # 2026-27 NBA normal sezon gameId'leri genellikle "226" ile başlar
+        m = sub["gameId"].notna() & g_str.str.startswith("226")
         if m.any():
             filtered = sub.loc[m].copy()
-            filtered["dt_parsed"] = dt_s.loc[m]
+            dt_parsed = pd.to_datetime(filtered.get("gameDateTimeEst"), errors="coerce")
+            filtered["dt_parsed"] = dt_parsed.fillna(pd.Timestamp("2026-12-01"))
             filtered["gameId_str"] = filtered["gameId"].astype(str)
             chunks.append(filtered)
 
-        del sub, dt_s
+        del sub, g_str
 
     if not chunks:
         return pd.DataFrame()
