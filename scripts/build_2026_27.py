@@ -1,7 +1,6 @@
 import gzip
 import json
 import os
-import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
@@ -23,34 +22,24 @@ def save_gz(gz_path: str, data: dict) -> None:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
 
-def is_present(val) -> bool:
-    if val is None:
-        return False
-    if isinstance(val, (list, tuple, np.ndarray, pd.Series)):
-        return len(val) > 0
-    try:
-        if pd.isna(val):
-            return False
-    except (TypeError, ValueError):
-        pass
-    return str(val).strip() != ""
-
-
-def inspect_226_sample(parquet_path: str, out_gz_path: str) -> None:
+def inspect_sample(parquet_path: str, out_gz_path: str) -> None:
     pf = pq.ParquetFile(parquet_path)
-    sample_rows = []
+    last_batch_df = None
     for batch in pf.iter_batches(batch_size=100_000):
-        df = batch.to_pandas()
-        if "gameId" in df.columns:
-            m = df["gameId"].astype(str) == "22600001"
-            if m.any():
-                sub = df.loc[m]
-                for _, r in sub.head(3).iterrows():
-                    non_null = {k: v for k, v in r.to_dict().items() if is_present(v)}
-                    sample_rows.append(non_null)
-                break
+        last_batch_df = batch.to_pandas()
 
-    print("NON_NULL_22600001_ROWS:", json.dumps(sample_rows, default=str, ensure_ascii=False), flush=True)
+    if last_batch_df is not None and not last_batch_df.empty:
+        print("LAST_BATCH_GAME_IDS:", last_batch_df["gameId"].astype(str).unique()[:10].tolist() if "gameId" in last_batch_df.columns else [], flush=True)
+        r = last_batch_df.iloc[-1].to_dict()
+        cleaned = {}
+        for k, v in r.items():
+            try:
+                if v is not None and not (isinstance(v, float) and pd.isna(v)) and str(v) != "nan":
+                    cleaned[k] = str(v)
+            except Exception:
+                cleaned[k] = str(v)
+        print("LAST_ROW_PRESENT_COLS:", json.dumps(cleaned, ensure_ascii=False), flush=True)
+
     existing = load_existing_gz(out_gz_path)
     save_gz(out_gz_path, existing)
 
@@ -58,4 +47,4 @@ def inspect_226_sample(parquet_path: str, out_gz_path: str) -> None:
 if __name__ == "__main__":
     parquet_file = os.environ.get("PARQUET_PATH", "PlayByPlay.parquet")
     output_file = os.environ.get("OUT_GZ_PATH", "nba_2026_27.json.gz")
-    inspect_226_sample(parquet_file, output_file)
+    inspect_sample(parquet_file, output_file)
