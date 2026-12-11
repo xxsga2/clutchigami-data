@@ -52,24 +52,25 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
     pf = pq.ParquetFile(parquet_path)
     available_cols = set(pf.schema_arrow.names)
 
-    max_dt = None
-    sample_2026_dec = []
+    sample_2026 = []
+    unique_years_seen = set()
     check_cols = [c for c in ["gameDateTimeEst", "gameId"] if c in available_cols]
+
     for b in pf.iter_batches(batch_size=100_000, columns=check_cols or None):
         bdf = b.to_pandas()
         if "gameDateTimeEst" in bdf.columns and not bdf.empty:
-            s = pd.to_datetime(bdf["gameDateTimeEst"], errors="coerce").dropna()
-            if not s.empty:
-                b_max = s.max()
-                if max_dt is None or b_max > max_dt:
-                    max_dt = b_max
-            dec_mask = bdf["gameDateTimeEst"].astype(str).str.contains("2026-12", na=False)
-            if dec_mask.any() and len(sample_2026_dec) < 5:
-                cols_pick = [c for c in ["gameId", "gameDateTimeEst"] if c in bdf.columns]
-                sample_2026_dec.extend(bdf.loc[dec_mask, cols_pick].head(5).to_dict("records"))
+            s_raw = bdf["gameDateTimeEst"].astype(str)
+            m26 = s_raw.str.contains("2026", na=False)
+            if m26.any():
+                dt_26 = pd.to_datetime(bdf.loc[m26, "gameDateTimeEst"], errors="coerce").dropna()
+                if not dt_26.empty:
+                    unique_years_seen.update(dt_26.dt.strftime("%Y-%m").unique().tolist())
+                if len(sample_2026) < 10:
+                    cols_pick = [c for c in ["gameId", "gameDateTimeEst"] if c in bdf.columns]
+                    sample_2026.extend(bdf.loc[m26, cols_pick].head(10).to_dict("records"))
 
-    print("REAL_MAX_DT:", max_dt, flush=True)
-    print("SAMPLE_2026_12:", sample_2026_dec, flush=True)
+    print("2026_YEAR_MONTHS:", sorted(unique_years_seen), flush=True)
+    print("SAMPLE_2026:", sample_2026[:10], flush=True)
 
     wanted_cols = [
         "gameId",
@@ -106,22 +107,18 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
             continue
 
         dt_s = pd.to_datetime(sub["gameDateTimeEst"], errors="coerce")
-        start_y = np.where(dt_s.dt.month >= 8, dt_s.dt.year, dt_s.dt.year - 1)
-        end_two = np.mod(start_y + 1, 100)
-        season_s = (
-            pd.Series(start_y, index=sub.index).astype(str)
-            + "_"
-            + pd.Series(end_two, index=sub.index).astype(str).str.zfill(2)
+        # 2026-27 sezonu: Ağustos 2026 ve sonrası (veya 2027 ilk yarısı)
+        m = dt_s.notna() & sub["gameId"].notna() & (
+            ((dt_s.dt.year == 2026) & (dt_s.dt.month >= 8))
+            | ((dt_s.dt.year == 2027) & (dt_s.dt.month <= 7))
         )
-
-        m = dt_s.notna() & sub["gameId"].notna() & (season_s == "2026_27")
         if m.any():
             filtered = sub.loc[m].copy()
             filtered["dt_parsed"] = dt_s.loc[m]
             filtered["gameId_str"] = filtered["gameId"].astype(str)
             chunks.append(filtered)
 
-        del sub, dt_s, start_y, end_two, season_s
+        del sub, dt_s
 
     if not chunks:
         return pd.DataFrame()
