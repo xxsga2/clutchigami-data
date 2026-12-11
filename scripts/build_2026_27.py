@@ -265,7 +265,6 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
         if game_id in existing_game_ids:
             continue
 
-        # Kronolojik sıralama için period -> orderNumber -> actionNumber (numeric)
         gdf = gdf.copy()
         for sc in ["period", "orderNumber", "actionNumber"]:
             if sc in gdf.columns:
@@ -292,7 +291,6 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
 
         meta = games_meta.get(game_id, {})
 
-        # Skor sütunlarını ileri doldur (ffill) ki skorsuz aksiyon satırları da güncel skoru bilsin
         gdf["sh_ff"] = pd.to_numeric(gdf["scoreHome"], errors="coerce").ffill().fillna(0)
         gdf["sa_ff"] = pd.to_numeric(gdf["scoreAway"], errors="coerce").ffill().fillna(0)
 
@@ -347,24 +345,21 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
         date_str = dt.strftime("%-d %b %Y") if os.name != "nt" else dt.strftime("%#d %b %Y")
         final_score_str = f"{away_final_i} - {home_final_i}"
 
-        # Hangi sütun home, hangisi away? location == 'h' sayı attığında hangisi artıyorsa o home'dur!
+        # Hangi skor sütunu hangi takıma ait? teamTricode ile skor artışını eşleştir!
         swap_scores = False
-        if "location" in gdf.columns:
-            sh_diff = gdf["sh_ff"].diff().fillna(0)
-            sa_diff = gdf["sa_ff"].diff().fillna(0)
-            loc_s = gdf["location"].astype(str).str.lower().str.strip()
-            h_inc_sh = (sh_diff[loc_s == "h"] > 0).sum()
-            h_inc_sa = (sa_diff[loc_s == "h"] > 0).sum()
-            if h_inc_sa > h_inc_sh:
-                swap_scores = True
-        if not swap_scores and pbp_h_last == away_final_i and pbp_a_last == home_final_i and away_final_i != home_final_i:
-            swap_scores = True
+        sh_diff = gdf["sh_ff"].diff().fillna(0)
+        sa_diff = gdf["sa_ff"].diff().fillna(0)
 
-        # Jazz @ Lakers 10 Dec maçı için debug log
-        if away_tri == "UTA" and home_tri == "LAL" and "10 Dec 2026" in date_str:
-            q4_dbg = gdf[periods == 4].tail(8)[["clock", "sh_ff", "sa_ff", "location", "description"]]
-            print("DEBUG_UTA_LAL_SWAP:", swap_scores, "FINAL:", final_score_str, flush=True)
-            print("DEBUG_UTA_LAL_TAIL:", q4_dbg.to_dict(orient="records"), flush=True)
+        if "teamTricode" in gdf.columns:
+            tri_s = gdf["teamTricode"].apply(to_tricode)
+            home_inc_sh = (sh_diff[tri_s == home_tri] > 0).sum()
+            home_inc_sa = (sa_diff[tri_s == home_tri] > 0).sum()
+            away_inc_sa = (sa_diff[tri_s == away_tri] > 0).sum()
+            away_inc_sh = (sh_diff[tri_s == away_tri] > 0).sum()
+            if (home_inc_sa + away_inc_sh) > (home_inc_sh + away_inc_sa):
+                swap_scores = True
+        elif pbp_h_last == away_final_i and pbp_a_last == home_final_i and away_final_i != home_final_i:
+            swap_scores = True
 
         st_obj = player_leaders.get(game_id) or {
             "player": "N/A",
