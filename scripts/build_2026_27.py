@@ -1,17 +1,18 @@
+import gc
 import gzip
 import json
 import os
 import re
-from datetime import datetime
 import numpy as np
 import pandas as pd
 
 
 def parse_clock_to_seconds(clock_val) -> int:
-    """'PT06M02.00S' veya '06:02' gibi değerleri saniyeye çevirir."""
     if clock_val is None or (isinstance(clock_val, float) and np.isnan(clock_val)):
         return 0
     s = str(clock_val).strip()
+    if not s or s.lower() == "none":
+        return 0
     m = re.match(r"^PT(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$", s)
     if m:
         mins = int(m.group(1) or 0)
@@ -29,25 +30,6 @@ def parse_clock_to_seconds(clock_val) -> int:
         return 0
 
 
-def infer_season_label(dt: datetime) -> str:
-    """NBA sezonunu 'YYYY_YY' formatında döndürür (Ağustos ve sonrası yeni sezon)."""
-    start_year = dt.year if dt.month >= 8 else dt.year - 1
-    end_two_digits = str((start_year + 1) % 100).zfill(2)
-    return f"{start_year}_{end_two_digits}"
-
-
-def is_preseason_row(row) -> bool:
-    for col in ("gameType", "gameType_g", "periodType"):
-        if col in row and row[col] is not None:
-            val = str(row[col]).lower()
-            if "pre" in val or "preseason" in val:
-                return True
-    game_id = str(row.get("gameId", ""))
-    if len(game_id) >= 5 and game_id.startswith("1"):
-        return True
-    return False
-
-
 def load_existing_gz(gz_path: str) -> dict:
     if os.path.exists(gz_path):
         with gzip.open(gz_path, "rt", encoding="utf-8") as f:
@@ -58,12 +40,14 @@ def load_existing_gz(gz_path: str) -> dict:
 
 
 def save_gz(gz_path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(gz_path)), exist_ok=True)
+    parent = os.path.dirname(os.path.abspath(gz_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with gzip.open(gz_path, "wt", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "2026_27") -> None:
+def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
     existing = load_existing_gz(out_gz_path)
     existing_game_ids = set(existing["games"].keys())
 
@@ -73,15 +57,22 @@ def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "202
         print("Parquet boş, mevcut arşiv korundu.")
         return
 
-    df["dt_parsed"] = pd.to_datetime(df["gameDateTimeEst"], errors="coerce")
-    df = df.dropna(subset=["dt_parsed", "gameId"])
-    df["season_key"] = df["dt_parsed"].apply(infer_season_label)
-    df["gameId_str"] = df["gameId"].astype(str)
+    dt_series = pd.to_datetime(df["gameDateTimeEst"], errors="coerce")
+    start_year = np.where(dt_series.dt.month >= 8, dt_series.dt.year, dt_series.dt.year - 1)
+    end_two = np.mod(start_year + 1, 100)
+    season_series = pd.Series(start_year, index=df.index).astype(str) + "_" + pd.Series(end_two, index=df.index).astype(str).str.zfill(2)
 
-    season_df = df[df["season_key"] == target_season].copy()
+    mask = dt_series.notna() & df["gameId"].notna() & (season_series == "2026_27")
+    season_df = df.loc[mask].copy()
+    season_df["dt_parsed"] = dt_series.loc[mask]
+    season_df["gameId_str"] = season_df["gameId"].astype(str)
+
+    del df, dt_series, season_series
+    gc.collect()
+
     if season_df.empty:
         save_gz(out_gz_path, existing)
-        print(f"{target_season} sezonuna ait satır bulunamadı.")
+        print("2026_27 sezonuna ait satır bulunamadı.")
         return
 
     new_games_added = 0
@@ -91,13 +82,23 @@ def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "202
         if game_id in existing_game_ids:
             continue
 
-        gdf = gdf.sort_values(by=["period", "orderNumber", "actionNumber"], na_position="last")
+        sort_cols = [c for c in ["period", "orderNumber", "actionNumber"] if c in gdf.columns]
+        if sort_cols:
+            gdf = gdf.sort_values(by=sort_cols, na_position="last")
+
         first_row = gdf.iloc[0]
 
-        if is_preseason_row(first_row):
+        is_pre = False
+        for col in ("gameType", "gameType_g", "periodType"):
+            if col in gdf.columns and pd.notna(first_row.get(col)):
+                if "pre" in str(first_row.get(col)).lower():
+                    is_pre = True
+                    break
+        if is_pre or str(game_id).startswith("1"):
             continue
 
-        max_period = pd.to_numeric(gdf["period"], errors="coerce").max()
+        periods = pd.to_numeric(gdf["period"], errors="coerce")
+        max_period = periods.max()
         if pd.isna(max_period) or max_period < 4:
             continue
 
@@ -112,17 +113,20 @@ def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "202
 
         home_tri = None
         away_tri = None
-        for _, r in gdf.iterrows():
-            loc = str(r.get("location") or "").lower()
-            tri = r.get("teamTricode")
-            if isinstance(tri, str) and len(tri.strip()) == 3:
-                tri = tri.strip().upper()
-                if loc == "h" and not home_tri:
-                    home_tri = tri
-                elif loc == "v" and not away_tri:
-                    away_tri = tri
-            if home_tri and away_tri:
-                break
+        has_loc = "location" in gdf.columns
+        has_tri = "teamTricode" in gdf.columns
+        if has_loc and has_tri:
+            for r in gdf.itertuples(index=False):
+                loc = str(getattr(r, "location", "") or "").lower()
+                tri = getattr(r, "teamTricode", None)
+                if isinstance(tri, str) and len(tri.strip()) == 3:
+                    tri_u = tri.strip().upper()
+                    if loc == "h" and not home_tri:
+                        home_tri = tri_u
+                    elif loc == "v" and not away_tri:
+                        away_tri = tri_u
+                if home_tri and away_tri:
+                    break
 
         if not away_tri:
             away_tri = str(first_row.get("opponentteamName") or "AWY")[:3].upper()
@@ -140,8 +144,7 @@ def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "202
             player_rows = gdf[gdf["playerFullName"].notna()]
             if not player_rows.empty:
                 pts_col = pd.to_numeric(player_rows.get("pointsTotal"), errors="coerce").fillna(0)
-                top_idx = pts_col.idxmax()
-                top_r = gdf.loc[top_idx]
+                top_r = gdf.loc[pts_col.idxmax()]
                 st_player = str(top_r.get("playerFullName") or "N/A")
                 st_pts = int(float(top_r.get("pointsTotal") or 0))
                 st_reb = int(float(top_r.get("reboundTotal") or 0))
@@ -166,10 +169,10 @@ def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "202
         new_games_added += 1
 
         is_ot = max_period > 4
-        q4_df = gdf[pd.to_numeric(gdf["period"], errors="coerce") == 4]
-        for _, mrow in q4_df.iterrows():
-            sh = mrow.get("scoreHome")
-            sa = mrow.get("scoreAway")
+        q4_df = gdf[periods == 4]
+        for r in q4_df.itertuples(index=False):
+            sh = getattr(r, "scoreHome", np.nan)
+            sa = getattr(r, "scoreAway", np.nan)
             if pd.isna(sh) or pd.isna(sa):
                 continue
             sh_i = int(float(sh))
@@ -192,15 +195,18 @@ def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "202
                 else ("REG_WIN" if trailing_won else "REG_LOSS")
             )
 
-            ms_rem = parse_clock_to_seconds(mrow.get("clock"))
-            action_txt = str(mrow.get("description") or mrow.get("actionType") or "").strip()
+            clock_val = getattr(r, "clock", None)
+            poss_val = getattr(r, "possession", "any")
+            desc_val = getattr(r, "description", None)
+            act_val = getattr(r, "actionType", None)
+            action_txt = str(desc_val if pd.notna(desc_val) and str(desc_val).strip() else (act_val or "")).strip()
 
             existing["moments"].append({
                 "g": game_id,
                 "o": outcome_code,
-                "ms": ms_rem,
+                "ms": parse_clock_to_seconds(clock_val),
                 "df": diff,
-                "po": str(mrow.get("possession") or "any"),
+                "po": str(poss_val if pd.notna(poss_val) else "any"),
                 "tt": trailing_tri,
                 "ac": action_txt,
             })
@@ -213,4 +219,4 @@ def build_2026_27(parquet_path: str, out_gz_path: str, target_season: str = "202
 if __name__ == "__main__":
     parquet_file = os.environ.get("PARQUET_PATH", "PlayByPlay.parquet")
     output_file = os.environ.get("OUT_GZ_PATH", "nba_2026_27.json.gz")
-    build_2026_27(parquet_file, output_file, target_season="2026_27")
+    build_2026_27(parquet_file, output_file)
