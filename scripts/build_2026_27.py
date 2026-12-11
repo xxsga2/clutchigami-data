@@ -52,26 +52,6 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
     pf = pq.ParquetFile(parquet_path)
     available_cols = set(pf.schema_arrow.names)
 
-    found_target_game = False
-    sample_game_ids = set()
-    id_cols = [c for c in ["gameId", "game_id", "GAME_ID", "seasonId", "season", "gameDateEst", "gameDate", "gameDateTimeEst"] if c in available_cols]
-    print("ID_AND_DATE_COLS:", id_cols, flush=True)
-
-    for b in pf.iter_batches(batch_size=100_000, columns=id_cols or None):
-        bdf = b.to_pandas()
-        if "gameId" in bdf.columns and not bdf.empty:
-            g_str = bdf["gameId"].astype(str)
-            m_226 = g_str.str.startswith("226")
-            if m_226.any():
-                sample_game_ids.update(g_str.loc[m_226].head(10).tolist())
-            if (g_str == "22601230").any() and not found_target_game:
-                found_target_game = True
-                row_idx = g_str[g_str == "22601230"].index[0]
-                print("TARGET_22601230_ROW:", bdf.loc[row_idx].to_dict(), flush=True)
-
-    print("SAMPLE_226_GAME_IDS:", sorted(sample_game_ids)[:15], flush=True)
-    print("FOUND_22601230:", found_target_game, flush=True)
-
     wanted_cols = [
         "gameId",
         "gameDateTimeEst",
@@ -107,7 +87,6 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
             continue
 
         g_str = sub["gameId"].astype(str)
-        # 2026-27 NBA normal sezon gameId'leri genellikle "226" ile başlar
         m = sub["gameId"].notna() & g_str.str.startswith("226")
         if m.any():
             filtered = sub.loc[m].copy()
