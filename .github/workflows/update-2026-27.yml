@@ -2,9 +2,8 @@ name: Update NBA 2026-27 Clutchigami Archive
 
 on:
   schedule:
-    # Her gün 10:00 UTC (Türkiye saatiyle 13:00)
     - cron: "0 10 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -12,6 +11,7 @@ permissions:
 jobs:
   update-season-2026-27:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,24 +22,23 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pandas pyarrow kaggle six
+        run: python -m pip install --upgrade pip && pip install pandas pyarrow numpy kagglehub
 
       - name: Download latest PlayByPlay.parquet from Kaggle
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
-          mkdir -p /tmp/kaggle_data
-          kaggle datasets download -d eoinamoore/historical-nba-data-and-player-box-scores -f PlayByPlay.parquet -p /tmp/kaggle_data --unzip
+          python -u -c "
+          import os, shutil, kagglehub
+          path = kagglehub.dataset_download('eoinamoore/historical-nba-data-and-player-box-scores', path='PlayByPlay.parquet')
+          shutil.copyfile(path, 'PlayByPlay.parquet')
+          print('Copied to PlayByPlay.parquet:', os.path.getsize('PlayByPlay.parquet'))
+          "
 
       - name: Incrementally build/update nba_2026_27.json.gz
-        env:
-          PARQUET_PATH: /tmp/kaggle_data/PlayByPlay.parquet
-          OUT_GZ_PATH: nba_2026_27.json.gz
-        run: |
-          python scripts/build_2026_27.py
+        run: python -u scripts/build_2026_27.py
 
       - name: Commit and push updated archive if changed
         run: |
@@ -49,6 +48,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "Yeni maç bulunamadı, commit atlanıyor."
           else
-            git commit -m "chore(data): update nba_2026_27.json.gz with latest finished games"
+            git commit -m "Update NBA 2026-27 archive"
             git push
           fi
