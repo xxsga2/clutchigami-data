@@ -101,6 +101,106 @@ def save_gz(gz_path: str, data: dict) -> None:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
 
+def load_games_meta(games_csv_path: str) -> dict:
+    meta = {}
+    if not os.path.exists(games_csv_path):
+        return meta
+    gdf = pd.read_csv(games_csv_path, low_memory=False)
+    if "gameId" not in gdf.columns:
+        return meta
+
+    gdf["gid"] = gdf["gameId"].apply(norm_game_id)
+    gdf = gdf[gdf["gid"].str.startswith("226")]
+
+    for _, r in gdf.iterrows():
+        gid = r["gid"]
+        dt = pd.to_datetime(r.get("gameDateTimeEst") or r.get("gameDate"), errors="coerce")
+        away_name = r.get("awayteamName") or r.get("visitorTeamName") or r.get("awayTeam") or ""
+        home_name = r.get("hometeamName") or r.get("homeTeamName") or r.get("homeTeam") or ""
+        away_tri = to_tricode(r.get("awayteamTricode") or away_name)
+        home_tri = to_tricode(r.get("hometeamTricode") or home_name)
+        away_disp = format_team_display(away_name or away_tri)
+        home_disp = format_team_display(home_name or home_tri)
+
+        meta[gid] = {
+            "dt": dt if pd.notna(dt) else None,
+            "away_tri": away_tri,
+            "home_tri": home_tri,
+            "away_disp": away_disp,
+            "home_disp": home_disp,
+            "away_score": r.get("awayScore"),
+            "home_score": r.get("homeScore"),
+        }
+    return meta
+
+
+def load_player_leaders(player_csv_path: str) -> dict:
+    leaders = {}
+    if not os.path.exists(player_csv_path):
+        return leaders
+
+    header = pd.read_csv(player_csv_path, nrows=0).columns.tolist()
+    col_map = {c.lower(): c for c in header}
+
+    gid_col = col_map.get("gameid")
+    pts_col = col_map.get("points") or col_map.get("pointstotal")
+    if not gid_col or not pts_col:
+        return leaders
+
+    desired_lower = [
+        "gameid", "firstname", "lastname", "playerfullname", "playername",
+        "points", "pointstotal", "reboundstotal", "reboundtotal",
+        "assists", "assisttotal", "steals", "stealtotal", "blocks", "blocktotal",
+    ]
+    read_cols = [col_map[c] for c in desired_lower if c in col_map]
+
+    chunks = []
+    for chunk in pd.read_csv(player_csv_path, usecols=read_cols, chunksize=200_000, low_memory=False):
+        chunk["gid"] = chunk[gid_col].apply(norm_game_id)
+        sub = chunk[chunk["gid"].str.startswith("226")].copy()
+        if not sub.empty:
+            chunks.append(sub)
+
+    if not chunks:
+        return leaders
+
+    pdf = pd.concat(chunks, ignore_index=True)
+    pdf["pts_num"] = pd.to_numeric(pdf[pts_col], errors="coerce").fillna(-1)
+
+    reb_col = col_map.get("reboundstotal") or col_map.get("reboundtotal")
+    ast_col = col_map.get("assists") or col_map.get("assisttotal")
+    stl_col = col_map.get("steals") or col_map.get("stealtotal")
+    blk_col = col_map.get("blocks") or col_map.get("blocktotal")
+    full_col = col_map.get("playerfullname") or col_map.get("playername")
+    fn_col = col_map.get("firstname")
+    ln_col = col_map.get("lastname")
+
+    for gid, grp in pdf.groupby("gid", sort=False):
+        top = grp.loc[grp["pts_num"].idxmax()]
+        if top["pts_num"] < 0:
+            continue
+
+        pname = ""
+        if full_col and pd.notna(top.get(full_col)) and str(top.get(full_col)).strip():
+            pname = str(top.get(full_col)).strip()
+        else:
+            fn = str(top.get(fn_col) or "").strip() if fn_col else ""
+            ln = str(top.get(ln_col) or "").strip() if ln_col else ""
+            pname = f"{fn} {ln}".strip()
+        if not pname:
+            pname = "N/A"
+
+        leaders[gid] = {
+            "player": pname,
+            "pts": int(float(top.get(pts_col) or 0)),
+            "reb": int(float(top.get(reb_col) or 0)) if reb_col else 0,
+            "ast": int(float(top.get(ast_col) or 0)) if ast_col else 0,
+            "stl": int(float(top.get(stl_col) or 0)) if stl_col else 0,
+            "blk": int(float(top.get(blk_col) or 0)) if blk_col else 0,
+        }
+    return leaders
+
+
 def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
     pf = pq.ParquetFile(parquet_path)
     available_cols = set(pf.schema_arrow.names)
@@ -159,14 +259,13 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
     return out
 
 
-def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
+def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, out_gz_path: str) -> None:
     existing = load_existing_gz(out_gz_path)
 
-    # Önceki hatalı/eksik kayıtları temizle ki gameDateTimeEst_g ile yeniden yazılsın
     bad_ids = {
         gid for gid, ginfo in existing["games"].items()
-        if "NAN" in str(ginfo.get("m", "")).upper()
-        or ginfo.get("d") == "1 Dec 2026"
+        if "AWY @ HME" in str(ginfo.get("m", ""))
+        or "NAN" in str(ginfo.get("m", "")).upper()
         or ginfo.get("st", {}).get("player") == "N/A"
     }
     if bad_ids:
@@ -175,6 +274,9 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
         existing["moments"] = [m for m in existing["moments"] if m.get("g") not in bad_ids]
 
     existing_game_ids = set(existing["games"].keys())
+    games_meta = load_games_meta(games_csv_path)
+    player_leaders = load_player_leaders(player_csv_path)
+
     season_df = extract_2026_27_rows(parquet_path)
     if season_df.empty:
         save_gz(out_gz_path, existing)
@@ -208,17 +310,23 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
         if pd.isna(max_period) or max_period < 4:
             continue
 
+        meta = games_meta.get(game_id, {})
+
         sh_valid = pd.to_numeric(gdf["scoreHome"], errors="coerce").dropna() if "scoreHome" in gdf.columns else pd.Series(dtype=float)
         sa_valid = pd.to_numeric(gdf["scoreAway"], errors="coerce").dropna() if "scoreAway" in gdf.columns else pd.Series(dtype=float)
-        if sh_valid.empty or sa_valid.empty:
+        if not sh_valid.empty and not sa_valid.empty:
+            home_final_i = int(float(sh_valid.iloc[-1]))
+            away_final_i = int(float(sa_valid.iloc[-1]))
+        elif pd.notna(meta.get("home_score")) and pd.notna(meta.get("away_score")):
+            home_final_i = int(float(meta["home_score"]))
+            away_final_i = int(float(meta["away_score"]))
+        else:
             continue
 
-        home_final_i = int(float(sh_valid.iloc[-1]))
-        away_final_i = int(float(sa_valid.iloc[-1]))
+        home_tri = meta.get("home_tri") or ""
+        away_tri = meta.get("away_tri") or ""
 
-        home_tri = ""
-        away_tri = ""
-        if "location" in gdf.columns and "teamTricode" in gdf.columns:
+        if (not home_tri or not away_tri) and "location" in gdf.columns and "teamTricode" in gdf.columns:
             for r in gdf.itertuples(index=False):
                 loc = str(getattr(r, "location", "") or "").lower().strip()
                 tri = to_tricode(getattr(r, "teamTricode", None))
@@ -244,16 +352,17 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
         if not home_tri:
             home_tri = to_tricode(first_row.get("playerteamName")) or "HME"
 
-        away_disp = format_team_display(away_tri)
-        home_disp = format_team_display(home_tri)
+        away_disp = meta.get("away_disp") or format_team_display(away_tri)
+        home_disp = meta.get("home_disp") or format_team_display(home_tri)
 
-        dt = None
-        for dcol in ("gameDateTimeEst_g", "gameDateTimeEst"):
-            if dcol in gdf.columns:
-                ds = pd.to_datetime(gdf[dcol], errors="coerce").dropna()
-                if not ds.empty:
-                    dt = ds.iloc[0]
-                    break
+        dt = meta.get("dt")
+        if dt is None or pd.isna(dt):
+            for dcol in ("gameDateTimeEst_g", "gameDateTimeEst"):
+                if dcol in gdf.columns:
+                    ds = pd.to_datetime(gdf[dcol], errors="coerce").dropna()
+                    if not ds.empty:
+                        dt = ds.iloc[0]
+                        break
         if dt is None or pd.isna(dt):
             dt = pd.Timestamp("2026-10-20")
 
@@ -261,35 +370,39 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
         date_str = dt.strftime("%-d %b %Y") if os.name != "nt" else dt.strftime("%#d %b %Y")
         final_score_str = f"{away_final_i} - {home_final_i}"
 
-        st_player = "N/A"
-        st_pts = st_reb = st_ast = st_stl = st_blk = 0
-        name_col = "playerFullName" if "playerFullName" in gdf.columns else ("playerName" if "playerName" in gdf.columns else None)
-        if name_col and "pointsTotal" in gdf.columns:
-            pts_all = pd.to_numeric(gdf["pointsTotal"], errors="coerce").dropna()
-            if not pts_all.empty:
-                top_r = gdf.loc[pts_all.idxmax()]
-                p_val = top_r.get(name_col)
-                if pd.notna(p_val) and str(p_val).strip():
-                    st_player = str(p_val).strip()
-                    st_pts = int(float(top_r.get("pointsTotal") or 0))
-                    st_reb = int(float(top_r.get("reboundTotal") or 0))
-                    st_ast = int(float(top_r.get("assistTotal") or 0))
-                    st_stl = int(float(top_r.get("stealTotal") or 0))
-                    st_blk = int(float(top_r.get("blockTotal") or 0))
-
-        existing["games"][game_id] = {
-            "m": matchup_str,
-            "y": int(dt.year),
-            "d": date_str,
-            "fs": final_score_str,
-            "st": {
+        if game_id in player_leaders:
+            st_obj = player_leaders[game_id]
+        else:
+            st_player = "N/A"
+            st_pts = st_reb = st_ast = st_stl = st_blk = 0
+            name_col = "playerFullName" if "playerFullName" in gdf.columns else ("playerName" if "playerName" in gdf.columns else None)
+            if name_col and "pointsTotal" in gdf.columns:
+                pts_all = pd.to_numeric(gdf["pointsTotal"], errors="coerce").dropna()
+                if not pts_all.empty:
+                    top_r = gdf.loc[pts_all.idxmax()]
+                    p_val = top_r.get(name_col)
+                    if pd.notna(p_val) and str(p_val).strip():
+                        st_player = str(p_val).strip()
+                        st_pts = int(float(top_r.get("pointsTotal") or 0))
+                        st_reb = int(float(top_r.get("reboundTotal") or 0))
+                        st_ast = int(float(top_r.get("assistTotal") or 0))
+                        st_stl = int(float(top_r.get("stealTotal") or 0))
+                        st_blk = int(float(top_r.get("blockTotal") or 0))
+            st_obj = {
                 "player": st_player,
                 "pts": st_pts,
                 "reb": st_reb,
                 "ast": st_ast,
                 "stl": st_stl,
                 "blk": st_blk,
-            },
+            }
+
+        existing["games"][game_id] = {
+            "m": matchup_str,
+            "y": int(dt.year),
+            "d": date_str,
+            "fs": final_score_str,
+            "st": st_obj,
         }
         new_games_added += 1
 
@@ -343,5 +456,7 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
 
 if __name__ == "__main__":
     parquet_file = os.environ.get("PARQUET_PATH", "PlayByPlay.parquet")
+    games_file = os.environ.get("GAMES_CSV_PATH", "Games.csv")
+    player_file = os.environ.get("PLAYER_CSV_PATH", "PlayerStatistics.csv")
     output_file = os.environ.get("OUT_GZ_PATH", "nba_2026_27.json.gz")
-    build_2026_27(parquet_file, output_file)
+    build_2026_27(parquet_file, games_file, player_file, output_file)
