@@ -242,6 +242,7 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
 def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, out_gz_path: str) -> None:
     existing = load_existing_gz(out_gz_path)
 
+    # Mevcut tüm 226... kayıtlarını temizleyip doğrulanmış skor yönüyle yeniden üret
     old_226_ids = {gid for gid in existing["games"].keys() if str(gid).startswith("226")}
     if old_226_ids:
         for gid in old_226_ids:
@@ -260,6 +261,7 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
 
     new_games_added = 0
     new_moments_added = 0
+    swapped_count = 0
 
     for game_id, gdf in season_df.groupby("gameId_str", sort=False):
         if game_id in existing_game_ids:
@@ -294,15 +296,15 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
         gdf["sh_ff"] = pd.to_numeric(gdf["scoreHome"], errors="coerce").ffill().fillna(0)
         gdf["sa_ff"] = pd.to_numeric(gdf["scoreAway"], errors="coerce").ffill().fillna(0)
 
-        pbp_h_last = int(float(gdf["sh_ff"].iloc[-1]))
-        pbp_a_last = int(float(gdf["sa_ff"].iloc[-1]))
+        pbp_h_max = int(float(gdf["sh_ff"].max()))
+        pbp_a_max = int(float(gdf["sa_ff"].max()))
 
         if pd.notna(meta.get("home_score")) and pd.notna(meta.get("away_score")):
             home_final_i = int(float(meta["home_score"]))
             away_final_i = int(float(meta["away_score"]))
         else:
-            home_final_i = pbp_h_last
-            away_final_i = pbp_a_last
+            home_final_i = pbp_h_max
+            away_final_i = pbp_a_max
 
         home_tri = meta.get("home_tri") or ""
         away_tri = meta.get("away_tri") or ""
@@ -345,21 +347,11 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
         date_str = dt.strftime("%-d %b %Y") if os.name != "nt" else dt.strftime("%#d %b %Y")
         final_score_str = f"{away_final_i} - {home_final_i}"
 
-        # Hangi skor sütunu hangi takıma ait? teamTricode ile skor artışını eşleştir!
+        # Games.csv final skoru ile PBP maksimum skorlarını karşılaştır: ters ise otomatik çevir
         swap_scores = False
-        sh_diff = gdf["sh_ff"].diff().fillna(0)
-        sa_diff = gdf["sa_ff"].diff().fillna(0)
-
-        if "teamTricode" in gdf.columns:
-            tri_s = gdf["teamTricode"].apply(to_tricode)
-            home_inc_sh = (sh_diff[tri_s == home_tri] > 0).sum()
-            home_inc_sa = (sa_diff[tri_s == home_tri] > 0).sum()
-            away_inc_sa = (sa_diff[tri_s == away_tri] > 0).sum()
-            away_inc_sh = (sh_diff[tri_s == away_tri] > 0).sum()
-            if (home_inc_sa + away_inc_sh) > (home_inc_sh + away_inc_sa):
-                swap_scores = True
-        elif pbp_h_last == away_final_i and pbp_a_last == home_final_i and away_final_i != home_final_i:
+        if pbp_h_max == away_final_i and pbp_a_max == home_final_i and away_final_i != home_final_i:
             swap_scores = True
+            swapped_count += 1
 
         st_obj = player_leaders.get(game_id) or {
             "player": "N/A",
@@ -427,7 +419,7 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
             new_moments_added += 1
 
     save_gz(out_gz_path, existing)
-    print(f"Tamamlandı: +{new_games_added} yeni maç, +{new_moments_added} yeni Q4 moment eklendi -> {out_gz_path}", flush=True)
+    print(f"Tamamlandı: +{new_games_added} yeni maç ({swapped_count} maçta ters skor düzeltildi), +{new_moments_added} yeni Q4 moment eklendi -> {out_gz_path}", flush=True)
 
 
 if __name__ == "__main__":
