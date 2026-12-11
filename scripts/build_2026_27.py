@@ -180,4 +180,4 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
                         home_tri = tri_u
                     elif loc == "v" and not away_tri:
                         away_tri = tri_u
-                if home_tri and away_tri
+                if home_tri and away_tri:
