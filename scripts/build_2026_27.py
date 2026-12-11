@@ -51,6 +51,15 @@ def save_gz(gz_path: str, data: dict) -> None:
 def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
     pf = pq.ParquetFile(parquet_path)
     available_cols = set(pf.schema_arrow.names)
+    print("COLS:", sorted(available_cols))
+    date_cols = [c for c in ["gameDateTimeEst", "gameDate", "gameDateEst", "date"] if c in available_cols]
+    print("DATE_COLS:", date_cols)
+    for b in pf.iter_batches(batch_size=100_000, columns=date_cols or None):
+        bdf = b.to_pandas()
+        for c in date_cols:
+            s = pd.to_datetime(bdf[c], errors="coerce").dropna()
+            if not s.empty:
+                print(c, "MIN/MAX:", s.min(), "->", s.max())
 
     wanted_cols = [
         "gameId",
@@ -171,98 +180,4 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
                         home_tri = tri_u
                     elif loc == "v" and not away_tri:
                         away_tri = tri_u
-                if home_tri and away_tri:
-                    break
-
-        if not away_tri:
-            away_tri = str(first_row.get("opponentteamName") or "AWY")[:3].upper()
-        if not home_tri:
-            home_tri = str(first_row.get("playerteamName") or "HME")[:3].upper()
-
-        dt = first_row["dt_parsed"]
-        matchup_str = f"{away_tri} @ {home_tri}"
-        date_str = dt.strftime("%-d %b %Y") if os.name != "nt" else dt.strftime("%#d %b %Y")
-        final_score_str = f"{away_final_i} - {home_final_i}"
-
-        st_player = "N/A"
-        st_pts = st_reb = st_ast = st_stl = st_blk = 0
-        if "playerFullName" in gdf.columns:
-            player_rows = gdf[gdf["playerFullName"].notna()]
-            if not player_rows.empty:
-                pts_col = pd.to_numeric(player_rows.get("pointsTotal"), errors="coerce").fillna(0)
-                top_r = gdf.loc[pts_col.idxmax()]
-                st_player = str(top_r.get("playerFullName") or "N/A")
-                st_pts = int(float(top_r.get("pointsTotal") or 0))
-                st_reb = int(float(top_r.get("reboundTotal") or 0))
-                st_ast = int(float(top_r.get("assistTotal") or 0))
-                st_stl = int(float(top_r.get("stealTotal") or 0))
-                st_blk = int(float(top_r.get("blockTotal") or 0))
-
-        existing["games"][game_id] = {
-            "m": matchup_str,
-            "y": int(dt.year),
-            "d": date_str,
-            "fs": final_score_str,
-            "st": {
-                "player": st_player,
-                "pts": st_pts,
-                "reb": st_reb,
-                "ast": st_ast,
-                "stl": st_stl,
-                "blk": st_blk,
-            },
-        }
-        new_games_added += 1
-
-        is_ot = max_period > 4
-        q4_df = gdf[periods == 4]
-        for r in q4_df.itertuples(index=False):
-            sh = getattr(r, "scoreHome", np.nan)
-            sa = getattr(r, "scoreAway", np.nan)
-            if pd.isna(sh) or pd.isna(sa):
-                continue
-            sh_i = int(float(sh))
-            sa_i = int(float(sa))
-            diff = abs(sh_i - sa_i)
-
-            if sh_i < sa_i:
-                trailing_tri = home_tri
-                trailing_won = home_final_i > away_final_i
-            elif sa_i < sh_i:
-                trailing_tri = away_tri
-                trailing_won = away_final_i > home_final_i
-            else:
-                trailing_tri = "nan"
-                trailing_won = False
-
-            outcome_code = (
-                ("OT_WIN" if trailing_won else "OT_LOSS")
-                if is_ot
-                else ("REG_WIN" if trailing_won else "REG_LOSS")
-            )
-
-            clock_val = getattr(r, "clock", None)
-            poss_val = getattr(r, "possession", "any")
-            desc_val = getattr(r, "description", None)
-            act_val = getattr(r, "actionType", None)
-            action_txt = str(desc_val if pd.notna(desc_val) and str(desc_val).strip() else (act_val or "")).strip()
-
-            existing["moments"].append({
-                "g": game_id,
-                "o": outcome_code,
-                "ms": parse_clock_to_seconds(clock_val),
-                "df": diff,
-                "po": str(poss_val if pd.notna(poss_val) else "any"),
-                "tt": trailing_tri,
-                "ac": action_txt,
-            })
-            new_moments_added += 1
-
-    save_gz(out_gz_path, existing)
-    print(f"Tamamlandı: +{new_games_added} yeni maç, +{new_moments_added} yeni Q4 moment eklendi -> {out_gz_path}")
-
-
-if __name__ == "__main__":
-    parquet_file = os.environ.get("PARQUET_PATH", "PlayByPlay.parquet")
-    output_file = os.environ.get("OUT_GZ_PATH", "nba_2026_27.json.gz")
-    build_2026_27(parquet_file, output_file)
+                if home_tri and away_tri
