@@ -5,6 +5,7 @@ import os
 import re
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 
 def parse_clock_to_seconds(clock_val) -> int:
@@ -47,29 +48,76 @@ def save_gz(gz_path: str, data: dict) -> None:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
 
+def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
+    pf = pq.ParquetFile(parquet_path)
+    available_cols = set(pf.schema_arrow.names)
+
+    wanted_cols = [
+        "gameId",
+        "gameDateTimeEst",
+        "period",
+        "orderNumber",
+        "actionNumber",
+        "scoreHome",
+        "scoreAway",
+        "location",
+        "teamTricode",
+        "opponentteamName",
+        "playerteamName",
+        "playerFullName",
+        "pointsTotal",
+        "reboundTotal",
+        "assistTotal",
+        "stealTotal",
+        "blockTotal",
+        "clock",
+        "possession",
+        "description",
+        "actionType",
+        "gameType",
+        "gameType_g",
+        "periodType",
+    ]
+    read_cols = [c for c in wanted_cols if c in available_cols]
+
+    chunks = []
+    for batch in pf.iter_batches(batch_size=100_000, columns=read_cols):
+        sub = batch.to_pandas()
+        if sub.empty or "gameDateTimeEst" not in sub.columns or "gameId" not in sub.columns:
+            continue
+
+        dt_s = pd.to_datetime(sub["gameDateTimeEst"], errors="coerce")
+        start_y = np.where(dt_s.dt.month >= 8, dt_s.dt.year, dt_s.dt.year - 1)
+        end_two = np.mod(start_y + 1, 100)
+        season_s = (
+            pd.Series(start_y, index=sub.index).astype(str)
+            + "_"
+            + pd.Series(end_two, index=sub.index).astype(str).str.zfill(2)
+        )
+
+        m = dt_s.notna() & sub["gameId"].notna() & (season_s == "2026_27")
+        if m.any():
+            filtered = sub.loc[m].copy()
+            filtered["dt_parsed"] = dt_s.loc[m]
+            filtered["gameId_str"] = filtered["gameId"].astype(str)
+            chunks.append(filtered)
+
+        del sub, dt_s, start_y, end_two, season_s
+
+    if not chunks:
+        return pd.DataFrame()
+
+    out = pd.concat(chunks, ignore_index=True)
+    del chunks
+    gc.collect()
+    return out
+
+
 def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
     existing = load_existing_gz(out_gz_path)
     existing_game_ids = set(existing["games"].keys())
 
-    df = pd.read_parquet(parquet_path)
-    if df.empty:
-        save_gz(out_gz_path, existing)
-        print("Parquet boş, mevcut arşiv korundu.")
-        return
-
-    dt_series = pd.to_datetime(df["gameDateTimeEst"], errors="coerce")
-    start_year = np.where(dt_series.dt.month >= 8, dt_series.dt.year, dt_series.dt.year - 1)
-    end_two = np.mod(start_year + 1, 100)
-    season_series = pd.Series(start_year, index=df.index).astype(str) + "_" + pd.Series(end_two, index=df.index).astype(str).str.zfill(2)
-
-    mask = dt_series.notna() & df["gameId"].notna() & (season_series == "2026_27")
-    season_df = df.loc[mask].copy()
-    season_df["dt_parsed"] = dt_series.loc[mask]
-    season_df["gameId_str"] = season_df["gameId"].astype(str)
-
-    del df, dt_series, season_series
-    gc.collect()
-
+    season_df = extract_2026_27_rows(parquet_path)
     if season_df.empty:
         save_gz(out_gz_path, existing)
         print("2026_27 sezonuna ait satır bulunamadı.")
@@ -113,9 +161,7 @@ def build_2026_27(parquet_path: str, out_gz_path: str) -> None:
 
         home_tri = None
         away_tri = None
-        has_loc = "location" in gdf.columns
-        has_tri = "teamTricode" in gdf.columns
-        if has_loc and has_tri:
+        if "location" in gdf.columns and "teamTricode" in gdf.columns:
             for r in gdf.itertuples(index=False):
                 loc = str(getattr(r, "location", "") or "").lower()
                 tri = getattr(r, "teamTricode", None)
