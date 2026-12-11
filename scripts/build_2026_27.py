@@ -242,7 +242,6 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
 def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, out_gz_path: str) -> None:
     existing = load_existing_gz(out_gz_path)
 
-    # 226... kayıtlarını temizleyip son mantıkla yeniden üret
     old_226_ids = {gid for gid in existing["games"].keys() if str(gid).startswith("226")}
     if old_226_ids:
         for gid in old_226_ids:
@@ -266,7 +265,12 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
         if game_id in existing_game_ids:
             continue
 
-        sort_cols = [c for c in ["period", "orderNumber", "actionNumber"] if c in gdf.columns]
+        # Kronolojik sıralama için period -> orderNumber -> actionNumber (numeric)
+        gdf = gdf.copy()
+        for sc in ["period", "orderNumber", "actionNumber"]:
+            if sc in gdf.columns:
+                gdf[f"_{sc}_num"] = pd.to_numeric(gdf[sc], errors="coerce")
+        sort_cols = [f"_{sc}_num" for sc in ["period", "orderNumber", "actionNumber"] if f"_{sc}_num" in gdf.columns]
         if sort_cols:
             gdf = gdf.sort_values(by=sort_cols, na_position="last")
 
@@ -288,20 +292,19 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
 
         meta = games_meta.get(game_id, {})
 
-        sh_num = pd.to_numeric(gdf["scoreHome"], errors="coerce") if "scoreHome" in gdf.columns else pd.Series(dtype=float)
-        sa_num = pd.to_numeric(gdf["scoreAway"], errors="coerce") if "scoreAway" in gdf.columns else pd.Series(dtype=float)
+        # Skor sütunlarını ileri doldur (ffill) ki skorsuz aksiyon satırları da güncel skoru bilsin
+        gdf["sh_ff"] = pd.to_numeric(gdf["scoreHome"], errors="coerce").ffill().fillna(0)
+        gdf["sa_ff"] = pd.to_numeric(gdf["scoreAway"], errors="coerce").ffill().fillna(0)
 
-        sh_valid = sh_num.dropna()
-        sa_valid = sa_num.dropna()
+        pbp_h_last = int(float(gdf["sh_ff"].iloc[-1]))
+        pbp_a_last = int(float(gdf["sa_ff"].iloc[-1]))
 
         if pd.notna(meta.get("home_score")) and pd.notna(meta.get("away_score")):
             home_final_i = int(float(meta["home_score"]))
             away_final_i = int(float(meta["away_score"]))
-        elif not sh_valid.empty and not sa_valid.empty:
-            home_final_i = int(float(sh_valid.iloc[-1]))
-            away_final_i = int(float(sa_valid.iloc[-1]))
         else:
-            continue
+            home_final_i = pbp_h_last
+            away_final_i = pbp_a_last
 
         home_tri = meta.get("home_tri") or ""
         away_tri = meta.get("away_tri") or ""
@@ -344,6 +347,25 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
         date_str = dt.strftime("%-d %b %Y") if os.name != "nt" else dt.strftime("%#d %b %Y")
         final_score_str = f"{away_final_i} - {home_final_i}"
 
+        # Hangi sütun home, hangisi away? location == 'h' sayı attığında hangisi artıyorsa o home'dur!
+        swap_scores = False
+        if "location" in gdf.columns:
+            sh_diff = gdf["sh_ff"].diff().fillna(0)
+            sa_diff = gdf["sa_ff"].diff().fillna(0)
+            loc_s = gdf["location"].astype(str).str.lower().str.strip()
+            h_inc_sh = (sh_diff[loc_s == "h"] > 0).sum()
+            h_inc_sa = (sa_diff[loc_s == "h"] > 0).sum()
+            if h_inc_sa > h_inc_sh:
+                swap_scores = True
+        if not swap_scores and pbp_h_last == away_final_i and pbp_a_last == home_final_i and away_final_i != home_final_i:
+            swap_scores = True
+
+        # Jazz @ Lakers 10 Dec maçı için debug log
+        if away_tri == "UTA" and home_tri == "LAL" and "10 Dec 2026" in date_str:
+            q4_dbg = gdf[periods == 4].tail(8)[["clock", "sh_ff", "sa_ff", "location", "description"]]
+            print("DEBUG_UTA_LAL_SWAP:", swap_scores, "FINAL:", final_score_str, flush=True)
+            print("DEBUG_UTA_LAL_TAIL:", q4_dbg.to_dict(orient="records"), flush=True)
+
         st_obj = player_leaders.get(game_id) or {
             "player": "N/A",
             "pts": 0,
@@ -362,21 +384,11 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
         }
         new_games_added += 1
 
-        # PBP skor sütunlarının final skorla tutarlılığını kontrol et (ters kayıtlıysa düzelt)
-        swap_scores = False
-        if not sh_valid.empty and not sa_valid.empty:
-            pbp_h_last = int(float(sh_valid.iloc[-1]))
-            pbp_a_last = int(float(sa_valid.iloc[-1]))
-            if pbp_h_last == away_final_i and pbp_a_last == home_final_i and away_final_i != home_final_i:
-                swap_scores = True
-
         is_ot = max_period > 4
         q4_df = gdf[periods == 4]
         for r in q4_df.itertuples(index=False):
-            raw_h = getattr(r, "scoreHome", np.nan)
-            raw_a = getattr(r, "scoreAway", np.nan)
-            if pd.isna(raw_h) or pd.isna(raw_a):
-                continue
+            raw_h = getattr(r, "sh_ff", 0)
+            raw_a = getattr(r, "sa_ff", 0)
             if swap_scores:
                 sa_i = int(float(raw_h))
                 sh_i = int(float(raw_a))
