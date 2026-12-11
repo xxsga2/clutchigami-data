@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
@@ -22,6 +23,19 @@ def save_gz(gz_path: str, data: dict) -> None:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
 
+def is_present(val) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, (list, tuple, np.ndarray, pd.Series)):
+        return len(val) > 0
+    try:
+        if pd.isna(val):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return str(val).strip() != ""
+
+
 def inspect_226_sample(parquet_path: str, out_gz_path: str) -> None:
     pf = pq.ParquetFile(parquet_path)
     sample_rows = []
@@ -31,8 +45,8 @@ def inspect_226_sample(parquet_path: str, out_gz_path: str) -> None:
             m = df["gameId"].astype(str) == "22600001"
             if m.any():
                 sub = df.loc[m]
-                for idx, r in sub.head(3).iterrows():
-                    non_null = {k: v for k, v in r.to_dict().items() if pd.notna(v) and str(v).strip() != ""}
+                for _, r in sub.head(3).iterrows():
+                    non_null = {k: v for k, v in r.to_dict().items() if is_present(v)}
                     sample_rows.append(non_null)
                 break
 
