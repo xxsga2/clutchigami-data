@@ -415,6 +415,8 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
                 "po": str(poss_val if pd.notna(poss_val) else "any"),
                 "tt": trailing_tri,
                 "ac": action_txt,
+                "sh": sh_i,
+                "sa": sa_i,
             })
             new_moments_added += 1
 
