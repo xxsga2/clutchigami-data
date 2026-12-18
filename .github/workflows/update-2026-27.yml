@@ -46,6 +46,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The gzip header carries the build time, so the bytes change on every build: keep the committed file
+          # when the decompressed content is the same (no new games), so a no-op day makes no commit.
+          if git cat-file -e HEAD:nba_2026_27.json.gz 2>/dev/null && git show HEAD:nba_2026_27.json.gz | python -c "import gzip,sys; sys.exit(0 if gzip.decompress(sys.stdin.buffer.read()) == gzip.decompress(open('nba_2026_27.json.gz','rb').read()) else 1)"; then
+            git checkout -- nba_2026_27.json.gz
+            echo "Archive content unchanged."
+          fi
           git add nba_2026_27.json.gz
           if git diff --staged --quiet; then
             echo "Yeni maç bulunamadı, commit atlanıyor."
