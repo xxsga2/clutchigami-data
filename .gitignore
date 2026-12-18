@@ -1,0 +1,4 @@
+# Build output and caches of the player-file builders (scripts/players)
+scripts/players/out/
+scripts/players/.cache/
+__pycache__/

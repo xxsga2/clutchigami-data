@@ -1,0 +1,172 @@
+"""Real running scores of the 4th quarter, straight from the play-by-play, for the win-probability chart hover.
+
+    python scripts/build_scores.py [--only 26,25]
+
+Reads the per-season shards that build_players.py leaves in scripts/.cache/pbp_shards (so run that first, or
+its --reuse-shards path, once) and writes scripts/out/players/scores_<season>.json.gz:
+
+    {"v": 1, "games": {"<8-digit game id>": [h0, a0, sec, h, a, sec, h, a, ...]},
+     "lines": {"<8-digit game id>": [h1, a1, h2, a2, h3, a3, h4, a4, (h5, a5, ...)]}}
+
+`lines` is the score at the end of every period (home, away, cumulative), overtimes included, for games whose last
+pair equals the final score of Games.csv (pass it with --games), so the site can show a real line score with OT columns.
+
+h0 / a0 = home / away score when the 4th quarter starts (the last score of the 3rd quarter); each following
+triple is a change of the score inside Q4 with the clock (seconds left, whole seconds) at which it happened.
+The score at a clock second s is the last triple whose sec >= s. Nothing is estimated: a game whose feed does
+not give a plain, never-decreasing score in Q4 (jumps over 4 points between two rows, a decrease, or no score
+before the quarter) is left out, and the site then shows the verified margin and says why the score is missing.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent
+SHARDS = ROOT / ".cache" / "pbp_shards"
+OUT = ROOT / "out" / "players"
+
+
+def season_id(yy: int) -> str:
+    start = 1900 + yy if yy >= 96 else 2000 + yy
+    return f"{start}_{(start + 1) % 100:02d}"
+
+
+def clock_seconds(col: pd.Series) -> pd.Series:
+    m = col.astype(str).str.extract(r"^(?:PT)?(\d+)[M:](\d+(?:\.\d+)?)S?$")
+    return pd.to_numeric(m[0], errors="coerce").fillna(0) * 60 + pd.to_numeric(m[1], errors="coerce").fillna(0)
+
+
+def build_game(gp: pd.DataFrame) -> list[int] | None:
+    """Score changes of Q4. Older feeds list rows out of order, but a score only ever goes up, so the rows that
+    carry a score are put in order by the points on the board (home + away) and the clock must then run down."""
+    # A 0-0 row after the tip is the feed's "no score on this row" (older seasons write 0 / blank on every
+    # non-scoring row); a real game is never 0-0 again once it is under way, so those rows carry no score.
+    has = gp["scoreHome"].notna() & gp["scoreAway"].notna() & ((gp["scoreHome"] + gp["scoreAway"]) > 0)
+    scored = gp[has].copy()
+    scored["secs"] = np.rint(clock_seconds(scored["clock"]).to_numpy()).astype(int)
+    scored["tot"] = scored["scoreHome"] + scored["scoreAway"]
+    pre = scored[scored["period"] < 4]
+    q4 = scored[scored["period"] == 4]
+    if pre.empty or q4.empty:
+        return None
+    base = pre.sort_values(["tot", "scoreHome"], kind="stable").iloc[-1]
+    ch, ca, csec = float(base["scoreHome"]), float(base["scoreAway"]), 720
+    out = [int(ch), int(ca)]
+    for r in q4.sort_values(["tot", "scoreHome"], kind="stable").itertuples(index=False):
+        h, a, s = float(r.scoreHome), float(r.scoreAway), int(min(720, max(0, r.secs)))
+        if h == ch and a == ca:
+            continue
+        if h < ch or a < ca or h - ch > 4 or a - ca > 4 or s > csec:
+            return None
+        ch, ca, csec = h, a, s
+        out += [s, int(h), int(a)]
+    return out
+
+
+def build_lines(gp: pd.DataFrame, final: tuple[float, float] | None) -> list[int] | None:
+    """End-of-period cumulative scores. Rows are ordered by the points on the board inside each period (older feeds
+    list rows out of order); the last pair must be the game's final score, and no score may go down."""
+    has = gp["scoreHome"].notna() & gp["scoreAway"].notna() & ((gp["scoreHome"] + gp["scoreAway"]) > 0)
+    sc = gp[has].copy()
+    if sc.empty or final is None:
+        return None
+    sc["tot"] = sc["scoreHome"] + sc["scoreAway"]
+    last_period = int(gp["period"].max())
+    out: list[int] = []
+    ph, pa = 0.0, 0.0
+    for p in range(1, last_period + 1):
+        rows = sc[sc["period"] == p]
+        if rows.empty:
+            return None  # a period with no score at all cannot be told from a missing feed
+        r = rows.sort_values(["tot", "scoreHome"], kind="stable").iloc[-1]
+        h, a = float(r["scoreHome"]), float(r["scoreAway"])
+        if h < ph or a < pa:
+            return None
+        ph, pa = h, a
+        out += [int(h), int(a)]
+    if (ph, pa) != final:
+        return None
+    return out
+
+
+def second_periods(folder: Path, yy: str) -> dict[str, dict[int, tuple[int, int]]]:
+    """Score at the end of every period according to the second source (pbp<season end year>.csv): never-decreasing max per period."""
+    year = (1900 + int(yy) if int(yy) >= 96 else 2000 + int(yy)) + 1
+    f = folder / f"pbp{year}.csv"
+    if not f.exists():
+        return {}
+    d = pd.read_csv(f, usecols=["gameid", "period", "h_pts", "a_pts"], low_memory=False)
+    d["k"] = d["gameid"].astype(str).str.zfill(8)
+    d["h"] = pd.to_numeric(d["h_pts"], errors="coerce")
+    d["a"] = pd.to_numeric(d["a_pts"], errors="coerce")
+    per = d.groupby(["k", "period"]).agg(h=("h", "max"), a=("a", "max")).reset_index().sort_values(["k", "period"])
+    per["h"] = per.groupby("k")["h"].cummax()
+    per["a"] = per.groupby("k")["a"].cummax()
+    out: dict[str, dict[int, tuple[int, int]]] = {}
+    for k, p, h, a in zip(per["k"], per["period"], per["h"], per["a"]):
+        if h == h and a == a:
+            out.setdefault(k, {})[int(p)] = (int(h), int(a))
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only", default="", help="season codes such as 26,25")
+    ap.add_argument("--games", default="", help="Games.csv of the Kaggle dataset (final scores) for the line scores")
+    ap.add_argument("--cross", default="", help="folder with the second source's pbp<year>.csv: a game whose period scores differ between the two sources is left out (never guessed)")
+    args = ap.parse_args()
+    only = {s.strip() for s in args.only.split(",") if s.strip()}
+    finals: dict[str, tuple[float, float]] = {}
+    if args.games:
+        gm = pd.read_csv(args.games, low_memory=False, usecols=["gameId", "homeScore", "awayScore"])
+        gm["k"] = gm["gameId"].astype(str).str[-8:].str.zfill(8)
+        finals = {k: (float(h), float(a)) for k, h, a in zip(gm["k"], gm["homeScore"], gm["awayScore"]) if h == h and a == a}
+    OUT.mkdir(parents=True, exist_ok=True)
+    for f in sorted(SHARDS.glob("*.parquet")):
+        yy = f.stem
+        if only and yy not in only:
+            continue
+        sp = pd.read_parquet(f, columns=["g", "period", "clock", "orderNumber", "actionNumber", "scoreHome", "scoreAway"])
+        sp = sp.sort_values(["g", "period", "orderNumber", "actionNumber"], kind="stable")
+        games: dict[str, list[int]] = {}
+        lines: dict[str, list[int]] = {}
+        total = 0
+        for g, gp in sp.groupby("g", sort=False):
+            total += 1
+            row = build_game(gp)
+            if row is not None:
+                games[str(g)] = row
+            ln = build_lines(gp, finals.get(str(g)))
+            if ln is not None:
+                lines[str(g)] = ln
+        dropped = [0, 0]
+        if args.cross:
+            sec = second_periods(Path(args.cross), yy)
+            for g in list(set(lines) | set(games)):
+                theirs = sec.get(g)
+                if not theirs:
+                    continue
+                ln = lines.get(g)
+                if ln is not None and any(i < len(ln) // 2 and theirs[i + 1] != (ln[2 * i], ln[2 * i + 1]) for i in range(len(ln) // 2) if i + 1 in theirs):
+                    del lines[g]
+                    dropped[0] += 1
+                q = games.get(g)
+                if q is not None and 3 in theirs and theirs[3] != (q[0], q[1]):
+                    del games[g]
+                    dropped[1] += 1
+        season = season_id(int(yy))
+        path = OUT / f"scores_{season}.json.gz"
+        with gzip.open(path, "wt", encoding="utf-8", compresslevel=9) as fh:
+            json.dump({"v": 1, "games": games, "lines": lines}, fh, separators=(",", ":"))
+        ot = sum(1 for v in lines.values() if len(v) > 8)
+        print(f"{season}: {len(games)}/{total} Q4 score lines, {len(lines)} line scores ({ot} with overtime), {path.stat().st_size // 1024} KB" + (f"; left out after the cross-check: {dropped[0]} line scores, {dropped[1]} Q4 scores" if args.cross else ""), flush=True)
+
+
+if __name__ == "__main__":
+    main()

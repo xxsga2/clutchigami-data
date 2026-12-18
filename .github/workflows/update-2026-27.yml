@@ -53,3 +53,23 @@ jobs:
             git commit -m "Update NBA 2026-27 archive"
             git push
           fi
+
+      # Player files of the live season (player / box / minutes / scores), from the same Kaggle download. These steps run
+      # after the archive is pushed, so a builder failure can never hold the archive back; the previous player files stay live.
+      - name: Rebuild 2026-27 player files
+        run: |
+          python -u scripts/players/build_players.py . --all-games --only 26
+          python -u scripts/players/build_minutes.py . --only 26
+          python -u scripts/players/build_scores.py --games Games.csv --only 26
+
+      - name: Commit and push player files if their content changed
+        run: |
+          python -u scripts/players/publish_if_changed.py 2026_27
+          git add players/
+          if git diff --staged --quiet; then
+            echo "Player files unchanged, no commit."
+          else
+            git commit -m "Update 2026-27 player files"
+            git pull --rebase --quiet
+            git push
+          fi

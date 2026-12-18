@@ -1,0 +1,10 @@
+{
+  "repo": "xxsga2/clutchigami-main-1-rel",
+  "commit": "89908b7",
+  "path": "scripts/",
+  "sha256": {
+    "build_players.py": "7bff79a95854a71bb96d0f2cb969803e6ffb824bf0144e41ad1098865edc0906",
+    "build_minutes.py": "7e8cfcbf81eec2e9ddf0942dab4af58c4cd9486135f36132888b992d06311864",
+    "build_scores.py": "e471fc8dffb18fa61fa5a4d31afc4b34fc1cdd69136204d19470aefc744e5fe2"
+  }
+}
