@@ -31,6 +31,15 @@ NAME_TO_TRI.update({
 })
 
 
+# 2026-27 game ids by first digit: 2 regular season, 4 playoffs, 5 play-in, 6 NBA Cup final. Preseason (1) and All-Star
+# (3) games never enter the archive.
+SEASON_GAME_RE = r"[2456]26\d{5}$"
+
+
+def is_season_game(gid) -> bool:
+    return re.match(SEASON_GAME_RE, str(gid)) is not None
+
+
 def norm_game_id(val) -> str:
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return ""
@@ -115,7 +124,7 @@ def load_games_meta(games_csv_path: str) -> dict:
         return meta
 
     gdf["gid"] = gdf["gameId"].apply(norm_game_id)
-    gdf = gdf[gdf["gid"].str.startswith("226")]
+    gdf = gdf[gdf["gid"].str.match(SEASON_GAME_RE)]
 
     for _, r in gdf.iterrows():
         gid = r["gid"]
@@ -156,7 +165,7 @@ def load_player_leaders(player_csv_path: str) -> dict:
     chunks = []
     for chunk in pd.read_csv(player_csv_path, usecols=read_cols, chunksize=200_000, low_memory=False):
         chunk["gid"] = chunk["gameId"].apply(norm_game_id)
-        sub = chunk[chunk["gid"].str.startswith("226")].copy()
+        sub = chunk[chunk["gid"].str.match(SEASON_GAME_RE)].copy()
         if not sub.empty:
             chunks.append(sub)
 
@@ -222,7 +231,7 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
             continue
 
         gid_s = sub["gameId"].apply(norm_game_id)
-        m = gid_s.str.startswith("226")
+        m = gid_s.str.match(SEASON_GAME_RE)
         if m.any():
             filtered = sub.loc[m].copy()
             filtered["gameId_str"] = gid_s.loc[m]
@@ -242,12 +251,12 @@ def extract_2026_27_rows(parquet_path: str) -> pd.DataFrame:
 def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, out_gz_path: str) -> None:
     existing = load_existing_gz(out_gz_path)
 
-    # Mevcut tüm 226... kayıtlarını temizleyip doğrulanmış skor yönüyle yeniden üret
-    old_226_ids = {gid for gid in existing["games"].keys() if str(gid).startswith("226")}
-    if old_226_ids:
-        for gid in old_226_ids:
+    # Mevcut tüm 2026-27 kayıtlarını temizleyip doğrulanmış skor yönüyle yeniden üret
+    old_ids = {gid for gid in existing["games"].keys() if is_season_game(gid)}
+    if old_ids:
+        for gid in old_ids:
             existing["games"].pop(gid, None)
-        existing["moments"] = [m for m in existing["moments"] if m.get("g") not in old_226_ids]
+        existing["moments"] = [m for m in existing["moments"] if m.get("g") not in old_ids]
 
     existing_game_ids = set(existing["games"].keys())
     games_meta = load_games_meta(games_csv_path)
