@@ -1,6 +1,6 @@
 {
   "repo": "xxsga2/clutchigami-main-1-rel",
-  "commit": "not pushed to the site repo yet (work on top of fc5b7fd); sha256 identifies the files, replace with the commit when it is pushed",
+  "commit": "4860f21b2f210d325e685a97a4ec405387e21f97",
   "path": "scripts/",
   "sha256": {
     "build_players.py": "5b436e0bbbdae6f1275c4bd26e0271ffdccff23452ca11c02f595c6b5c440518",
