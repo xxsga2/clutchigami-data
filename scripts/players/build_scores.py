@@ -27,6 +27,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from build_minutes import read_second, with_second
+
 ROOT = Path(__file__).resolve().parent
 SHARDS = ROOT / ".cache" / "pbp_shards"
 OUT = ROOT / "out" / "players"
@@ -95,6 +97,16 @@ def build_lines(gp: pd.DataFrame, final: tuple[float, float] | None) -> list[int
     return out
 
 
+def box_scores(season: str) -> dict[str, tuple[float, float]]:
+    """Final score by adding up the players' points of the box file build_players.py wrote ({} without it)."""
+    f = OUT / f"box_{season}.json.gz"
+    if not f.exists():
+        return {}
+    with gzip.open(f, "rt", encoding="utf-8") as fh:
+        games = json.load(fh)["games"]
+    return {g: tuple(float(sum(r[4] for r in rows if r[1] == s)) for s in (1, 0)) for g, rows in games.items()}
+
+
 def second_periods(folder: Path, yy: str) -> dict[str, dict[int, tuple[int, int]]]:
     """Score at the end of every period according to the second source (pbp<season end year>.csv): never-decreasing max per period."""
     year = (1900 + int(yy) if int(yy) >= 96 else 2000 + int(yy)) + 1
@@ -132,17 +144,31 @@ def main() -> None:
         yy = f.stem
         if only and yy not in only:
             continue
-        sp = pd.read_parquet(f, columns=["g", "period", "clock", "orderNumber", "actionNumber", "scoreHome", "scoreAway"])
-        sp = sp.sort_values(["g", "period", "orderNumber", "actionNumber"], kind="stable")
+        sp = pd.read_parquet(f, columns=["g", "period", "clock", "orderNumber", "actionNumber", "scoreHome", "scoreAway", "personId"])
+        second = read_second(Path(args.cross) if args.cross else None, yy)
+        sp = with_second(sp, second).sort_values(["g", "period", "orderNumber", "actionNumber"], kind="stable")
+        other = {} if second is None else {g: d for g, d in second.groupby("g")}
         games: dict[str, list[int]] = {}
         lines: dict[str, list[int]] = {}
         total = 0
+        box_final = box_scores(season_id(int(yy)))
         for g, gp in sp.groupby("g", sort=False):
             total += 1
+            last = gp["period"].max()
+            if last > 4 and not (gp.loc[gp["period"] == last, "personId"] > 0).any():
+                gp = gp[gp["period"] < last]  # an overtime the feed opens but never plays (22600111)
+            alt = other.get(g)
             row = build_game(gp)
+            if row is None and alt is not None:
+                row = build_game(alt)
             if row is not None:
                 games[str(g)] = row
             ln = build_lines(gp, finals.get(str(g)))
+            if ln is None and alt is not None:
+                ln = build_lines(alt, finals.get(str(g)))
+            if ln is None and box_final.get(str(g)) not in (None, finals.get(str(g))):
+                # Games.csv is the odd one out in about 20 games: the players' points and the play-by-play agree with each other.
+                ln = build_lines(gp, box_final[str(g)])
             if ln is not None:
                 lines[str(g)] = ln
         dropped = [0, 0]
