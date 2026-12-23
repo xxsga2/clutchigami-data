@@ -1,11 +1,11 @@
 {
   "repo": "xxsga2/clutchigami-main-1-rel",
-  "commit": "c0f22078797f1815aa5b047242c646047db5b074",
+  "commit": "8117c172abd0bbbda5e8ec131e3b7bdd4ee30bbf",
   "path": "scripts/",
   "sha256": {
-    "build_players.py": "eef92b69ce028c6b3fe36a7c9047fe708c5cbc40771fdc04a988dd2c57595829",
-    "build_minutes.py": "d94ec527c09acc231adf4bb60098b6a4244588f858320360a14647e0112b8ce4",
-    "build_scores.py": "620a7083afd024f6e201f85bd76043cbb88c4a20dbff25d5d6720feba25a586a",
+    "build_players.py": "7aa58c24108ee7612183d0748cb812b742fa524ff7957c2e0e7a86474a17aa01",
+    "build_minutes.py": "e859249a75c39aa22bfa2514a5addaeb39756dc43f161d20b1d31554081be0ee",
+    "build_scores.py": "f71e317857844343b9e73461ebfe6767f5a0c76d13e520dbf78803212dee02eb",
     "build_careers.py": "d845ccde7f3b7ee7d85d28080797e65946f6b77c588b1f0d6c34fdcd83284186"
   }
 }

@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -182,10 +183,12 @@ def second_periods(folder: Path, yy: str) -> dict[str, dict[int, tuple[int, int]
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="", help="season codes such as 26,25")
-    ap.add_argument("--games", default="", help="Games.csv of the Kaggle dataset (final scores) for the line scores")
+    ap.add_argument("--games", required=True, help="Games.csv of the Kaggle dataset (final scores) for the line scores")
     ap.add_argument("--cross", default="", help="folder with the second source's pbp<year>.csv: a game whose period scores differ between the two sources is left out (never guessed)")
     ap.add_argument("--keep", default="", help="folder with published score files: start from them and change only proven entries")
     args = ap.parse_args()
+    if args.cross and not any(Path(args.cross).glob("pbp*.csv")):
+        sys.exit(f"--cross {args.cross}: no pbp<year>.csv there; nothing written")
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     finals: dict[str, tuple[float, float]] = {}
     teams: dict[str, tuple[int, int]] = {}

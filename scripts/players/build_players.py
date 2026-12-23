@@ -823,6 +823,10 @@ if __name__ == "__main__":
         i = argv.index("--extra")
         extra = Path(argv[i + 1])
         del argv[i : i + 2]
+        if not any(extra.glob("pbp*.csv")):
+            sys.exit(f"--extra {extra}: no pbp<year>.csv there; nothing written")
+    elif only != {"26"}:
+        print("WARNING: no --extra: completed seasons lose the steals and blocks that only the second source has", flush=True)
     args = [a for a in argv if not a.startswith("--")]
     if len(args) != 1:
         sys.exit(__doc__)

@@ -560,6 +560,10 @@ def main() -> None:
     ap.add_argument("--only", default="")
     ap.add_argument("--extra", default="", help="folder with the second source's pbp<year>.csv")
     args = ap.parse_args()
+    if args.extra and not any(Path(args.extra).glob("pbp*.csv")):
+        sys.exit(f"--extra {args.extra}: no pbp<year>.csv there; nothing written")
+    if not args.extra and args.only != "26":
+        print("WARNING: no --extra: completed seasons lose the minutes that only the second source gives", flush=True)
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     src = Path(args.src)
     box = pd.read_csv(src / "PlayerStatistics.csv", low_memory=False,
