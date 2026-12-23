@@ -15,7 +15,11 @@ h0 / a0 = home / away score when the 4th quarter starts (the last score of the 3
 triple is a change of the score inside Q4 with the clock (seconds left, whole seconds) at which it happened.
 The score at a clock second s is the last triple whose sec >= s. Nothing is estimated: a game whose feed does
 not give a plain, never-decreasing score in Q4 (jumps over 4 points between two rows, a decrease, or no score
-before the quarter) is left out, and the site then shows the verified margin and says why the score is missing.
+before the quarter) is counted from its made baskets instead, and used only when both teams' baskets add up to the known
+final score (count_game). Otherwise it is left out, and the site shows the verified margin and says why the score is missing.
+
+--keep <folder with the published scores_*.json.gz> corrects those files instead of writing them anew: every entry stays as it
+is unless the baskets prove a missing or wrong one, or the same scores have a clock that came too late.
 """
 from __future__ import annotations
 
@@ -57,6 +61,8 @@ def build_game(gp: pd.DataFrame) -> list[int] | None:
     q4 = scored[scored["period"] == 4]
     if pre.empty or q4.empty:
         return None
+    # A score stands from the first row that shows it; a later row (a replay review, a rebound typed in afterwards) can repeat it.
+    q4 = q4.assign(secs=q4.groupby(["scoreHome", "scoreAway"])["secs"].transform("max"))
     base = pre.sort_values(["tot", "scoreHome"], kind="stable").iloc[-1]
     ch, ca, csec = float(base["scoreHome"]), float(base["scoreAway"]), 720
     out = [int(ch), int(ca)]
@@ -69,6 +75,52 @@ def build_game(gp: pd.DataFrame) -> list[int] | None:
         ch, ca, csec = h, a, s
         out += [s, int(h), int(a)]
     return out
+
+
+def scores_of(row: list[int]) -> list[int]:
+    """A Q4 line without its clocks."""
+    return [v for i, v in enumerate(row) if i < 2 or (i - 2) % 3]
+
+
+def made_points(gp: pd.DataFrame) -> pd.DataFrame:
+    """Every made basket of a game with its points, side ("h" / "a" by team id), period and clock: the score without the feed's own running score."""
+    kind = gp["actionType"].fillna("").str.strip().str.lower()
+    text, result = gp["description"].fillna(""), gp["shotResult"].fillna("").str.strip()
+    ft = kind.isin(["free throw", "freethrow"])
+    fg = kind.isin(["made shot", "2pt", "3pt", "heave"])
+    made = (fg & (result == "Made")) | (ft & ((result == "Made") | ((result == "") & ~text.str.contains("MISS") & text.str.contains(r"PTS\)"))))
+    d = gp[made].copy()
+    d["v"] = np.where(ft[made], 1, np.where((kind[made] == "3pt") | text[made].str.contains("3PT"), 3, 2))
+    d["secs"] = np.rint(clock_seconds(d["clock"]).to_numpy()).clip(0, 720).astype(int)
+    return d
+
+
+def count_game(gp: pd.DataFrame, teams: tuple[int, int] | None, finals: list[tuple[float, float]]) -> tuple[list[int], list[int]] | None:
+    """Q4 score line and end-of-period scores counted from the made baskets, for a feed whose running score is broken (two 1997 and
+    1998 playoff games count it backwards). `teams` = (home id, away id). Only when both teams' baskets add up to a known final
+    and the 4th quarter ends at that final or level before an overtime; anything else is None, never a guess."""
+    if teams is None:
+        return None
+    d = made_points(gp)
+    if d.empty or not d["teamId"].isin(teams).all():
+        return None
+    home = d["teamId"] == teams[0]
+    last = int(gp["period"].max())
+    ends, h, a = [], 0, 0
+    for p in range(1, last + 1):
+        h += int(d.loc[home & (d["period"] == p), "v"].sum())
+        a += int(d.loc[~home & (d["period"] == p), "v"].sum())
+        ends += [h, a]
+    if last < 4 or (float(h), float(a)) not in finals:
+        return None
+    if (last == 4) == (ends[6] == ends[7]):
+        return None
+    h, a = ends[4], ends[5]
+    q4 = [h, a]
+    for sec, v, at_home in sorted(((int(s), int(v), bool(t)) for s, v, t, p in zip(d["secs"], d["v"], home, d["period"]) if p == 4), key=lambda x: -x[0]):
+        h, a = (h + v, a) if at_home else (h, a + v)
+        q4 += [sec, h, a]
+    return q4, ends
 
 
 def build_lines(gp: pd.DataFrame, final: tuple[float, float] | None) -> list[int] | None:
@@ -132,24 +184,33 @@ def main() -> None:
     ap.add_argument("--only", default="", help="season codes such as 26,25")
     ap.add_argument("--games", default="", help="Games.csv of the Kaggle dataset (final scores) for the line scores")
     ap.add_argument("--cross", default="", help="folder with the second source's pbp<year>.csv: a game whose period scores differ between the two sources is left out (never guessed)")
+    ap.add_argument("--keep", default="", help="folder with published score files: start from them and change only proven entries")
     args = ap.parse_args()
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     finals: dict[str, tuple[float, float]] = {}
+    teams: dict[str, tuple[int, int]] = {}
     if args.games:
-        gm = pd.read_csv(args.games, low_memory=False, usecols=["gameId", "homeScore", "awayScore"])
+        gm = pd.read_csv(args.games, low_memory=False, usecols=["gameId", "homeScore", "awayScore", "hometeamId", "awayteamId"])
         gm["k"] = gm["gameId"].astype(str).str[-8:].str.zfill(8)
         finals = {k: (float(h), float(a)) for k, h, a in zip(gm["k"], gm["homeScore"], gm["awayScore"]) if h == h and a == a}
+        teams = {k: (int(h), int(a)) for k, h, a in zip(gm["k"], gm["hometeamId"], gm["awayteamId"]) if h == h and a == a}
     OUT.mkdir(parents=True, exist_ok=True)
     for f in sorted(SHARDS.glob("*.parquet")):
         yy = f.stem
         if only and yy not in only:
             continue
-        sp = pd.read_parquet(f, columns=["g", "period", "clock", "orderNumber", "actionNumber", "scoreHome", "scoreAway", "personId"])
+        sp = pd.read_parquet(f, columns=["g", "period", "clock", "orderNumber", "actionNumber", "scoreHome", "scoreAway", "personId",
+                                         "teamId", "actionType", "description", "shotResult"])
         second = read_second(Path(args.cross) if args.cross else None, yy)
         sp = with_second(sp, second).sort_values(["g", "period", "orderNumber", "actionNumber"], kind="stable")
         other = {} if second is None else {g: d for g, d in second.groupby("g")}
         games: dict[str, list[int]] = {}
         lines: dict[str, list[int]] = {}
+        kept = None
+        if args.keep:
+            with gzip.open(Path(args.keep) / f"scores_{season_id(int(yy))}.json.gz", "rt", encoding="utf-8") as fh:
+                kept = json.load(fh)
+        changes = {"added": [], "clock": [], "periods": []}
         total = 0
         box_final = box_scores(season_id(int(yy)))
         for g, gp in sp.groupby("g", sort=False):
@@ -161,6 +222,26 @@ def main() -> None:
             row = build_game(gp)
             if row is None and alt is not None:
                 row = build_game(alt)
+            known = [f for f in (finals.get(str(g)), box_final.get(str(g))) if f is not None]
+            counted = count_game(gp, teams.get(str(g)), known)
+            if kept is not None:
+                old, old_ln = kept["games"].get(str(g)), kept["lines"].get(str(g))
+                if old is None and counted is not None:
+                    old = counted[0]
+                    changes["added"].append(str(g))
+                elif old is not None and row is not None and row != old and scores_of(row) == scores_of(old):
+                    old = row
+                    changes["clock"].append(str(g))
+                if counted is not None and old_ln != counted[1]:
+                    old_ln = counted[1]
+                    changes["periods"].append(str(g))
+                if old is not None:
+                    games[str(g)] = old
+                if old_ln is not None:
+                    lines[str(g)] = old_ln
+                continue
+            if row is None and counted is not None:
+                row = counted[0]
             if row is not None:
                 games[str(g)] = row
             ln = build_lines(gp, finals.get(str(g)))
@@ -169,10 +250,17 @@ def main() -> None:
             if ln is None and box_final.get(str(g)) not in (None, finals.get(str(g))):
                 # Games.csv is the odd one out in about 20 games: the players' points and the play-by-play agree with each other.
                 ln = build_lines(gp, box_final[str(g)])
+            if counted is not None:
+                ln = counted[1]
             if ln is not None:
                 lines[str(g)] = ln
+        if kept is not None:
+            for part, now in (("games", games), ("lines", lines)):
+                for g, v in kept[part].items():
+                    now.setdefault(g, v)  # a game only the second source has
+            print("  corrected: " + ", ".join(f"{k} {len(v)} {v[:12]}" for k, v in changes.items()), flush=True)
         dropped = [0, 0]
-        if args.cross:
+        if args.cross and kept is None:
             sec = second_periods(Path(args.cross), yy)
             for g in list(set(lines) | set(games)):
                 theirs = sec.get(g)
@@ -191,7 +279,7 @@ def main() -> None:
         with gzip.open(path, "wt", encoding="utf-8", compresslevel=9) as fh:
             json.dump({"v": 1, "games": games, "lines": lines}, fh, separators=(",", ":"))
         ot = sum(1 for v in lines.values() if len(v) > 8)
-        print(f"{season}: {len(games)}/{total} Q4 score lines, {len(lines)} line scores ({ot} with overtime), {path.stat().st_size // 1024} KB" + (f"; left out after the cross-check: {dropped[0]} line scores, {dropped[1]} Q4 scores" if args.cross else ""), flush=True)
+        print(f"{season}: {len(games)}/{total} Q4 score lines, {len(lines)} line scores ({ot} with overtime), {path.stat().st_size // 1024} KB" + (f"; left out after the cross-check: {dropped[0]} line scores, {dropped[1]} Q4 scores" if args.cross and kept is None else ""), flush=True)
 
 
 if __name__ == "__main__":

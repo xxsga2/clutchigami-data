@@ -525,7 +525,7 @@ def build(src: Path, all_games: bool, only: set[str], reuse_shards: bool, extra:
         names = {}
         by_game: dict[str, list] = collections.defaultdict(list)
         for r in sb.itertuples(index=False):
-            name = f"{r.firstName} {r.lastName}".replace("nan", "").strip()
+            name = " ".join(x.strip() for x in (r.firstName, r.lastName) if isinstance(x, str) and x.strip())  # an empty name is NaN, not text
             names[int(r.personId)] = whole_name.get(int(r.personId), name) if name[:1].islower() else name
             by_game[r.g].append(r)
         # Sides whose minutes are known, and games whose +/- is complete (each side adds up to 5 x the margin): elsewhere
