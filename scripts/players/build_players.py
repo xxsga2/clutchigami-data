@@ -47,7 +47,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from build_minutes import board, read_second, solve_team, with_second
+from build_minutes import board, read_second, repair_feed, solve_team, with_second, wrong_side
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "out" / "players"
@@ -182,17 +182,18 @@ def clutch_rows(gp: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def shard_pbp(path: Path, only: set[str]) -> list[str]:
     """One pass over the play-by-play: a small parquet per season (all periods) in scripts/.cache. With `only`
-    (season codes such as 26), just those seasons are rewritten and the other shards are kept."""
+    (season codes such as 26), just those seasons are rewritten and the other shards are kept. The old shards go only
+    after the whole source was read, so a cut-off download never leaves half a season behind."""
     SHARDS.mkdir(parents=True, exist_ok=True)
-    for f in SHARDS.glob("*.parquet"):
-        if not only or f.stem in only:
-            f.unlink()
+    source = pq.ParquetFile(path)
+    for f in SHARDS.glob("*.tmp"):
+        f.unlink()
     schema = pa.schema([(c, pa.string() if c in STR_COLS else pa.float64()) for c in SHARD_COLS])
     writers: dict[str, pq.ParquetWriter] = {}
     want = ["gameId", "period", "clock", "actionType", "subType", "description", "personId", "teamId", "teamTricode",
             "assistPersonId", "stealPersonId", "blockPersonId", "shotResult", "scoreHome", "scoreAway",
             "orderNumber", "actionNumber"]
-    for batch in pq.ParquetFile(path).iter_batches(batch_size=500_000, columns=want):
+    for batch in source.iter_batches(batch_size=500_000, columns=want):
         d = batch.to_pandas()
         d["g"] = gid_of(d.pop("gameId"))
         d = d[d["g"].str[0].isin(list("2456"))]
@@ -204,10 +205,15 @@ def shard_pbp(path: Path, only: set[str]) -> list[str]:
             if season_id(int(yy)) < "1996_97" or (only and yy not in only):
                 continue
             if yy not in writers:
-                writers[yy] = pq.ParquetWriter(SHARDS / f"{yy}.parquet", schema)
+                writers[yy] = pq.ParquetWriter(SHARDS / f"{yy}.tmp", schema)
             writers[yy].write_table(pa.Table.from_pandas(part[SHARD_COLS], schema=schema, preserve_index=False))
     for w in writers.values():
         w.close()
+    for f in SHARDS.glob("*.parquet"):
+        if not only or f.stem in only:
+            f.unlink()
+    for yy in writers:
+        (SHARDS / f"{yy}.tmp").replace(SHARDS / f"{yy}.parquet")
     return sorted((f.stem for f in SHARDS.glob("*.parquet")), key=lambda y: season_id(int(y)))
 
 
@@ -228,7 +234,7 @@ EXTRA_RE = re.compile(r"^\S.*\b(STEAL|BLOCK)\b \((\d+) (?:STL|BLK)\)\s*$")
 
 
 def load_extra(folder: Path | None, yy: str) -> dict[str, pd.DataFrame]:
-    """Steal and block rows of the second source (Kaggle szymonjwiak/nba-play-by-play-data-1997-2023, file pbp<season end year>.csv).
+    """Steal and block rows of the second source (Kaggle szymonjwiak/nba-play-by-play-data-1997-2023, 2.2 GB, file pbp<season end year>.csv).
     The main feed has none of them before 2019-20 (and for part of 2019-20); this one lists every "<name> STEAL (n STL)" /
     "<name> BLOCK (n BLK)" row with the NBA person id. Rows are keyed by the same 8-digit game id."""
     if folder is None:
@@ -514,7 +520,11 @@ def build(src: Path, all_games: bool, only: set[str], reuse_shards: bool, extra:
             continue
         season = season_id(int(yy))
         sb = box[box["g"].str[1:3] == yy].copy()
-        sp = pd.read_parquet(SHARDS / f"{yy}.parquet").sort_values(["g", "period", "orderNumber", "actionNumber"])
+        sp = repair_feed(pd.read_parquet(SHARDS / f"{yy}.parquet").sort_values(["g", "period", "orderNumber", "actionNumber"], ignore_index=True))
+        for (g, p), t in wrong_side(sb, sp, games).items():
+            m = (sb["g"] == g) & (sb["personId"].astype(int) == p)
+            sb.loc[m, "tid"], sb.loc[m, "home"] = t, int(t == int(games.at[g, "hometeamId"]))
+            team_of[(g, p)] = t
         second = read_second(extra, yy)
         sp = with_second(sp, second).sort_values(["g", "period", "orderNumber", "actionNumber"], kind="stable")
         other = {} if second is None else {g: d.reset_index(drop=True) for g, d in second.groupby("g")}
@@ -643,6 +653,12 @@ def build(src: Path, all_games: bool, only: set[str], reuse_shards: bool, extra:
             except (KeyError, ValueError, TypeError):
                 final = None
             if final:
+                # Games.csv itself is wrong when the baskets of both teams add up to the feed's own last score instead.
+                read = tuple(sum(full.get(int(r.personId), [0] * 14)[0] for r in rows if int(r.home) == s) for s in (1, 0))
+                shown = (int(np.nanmax(gp["scoreHome"])), int(np.nanmax(gp["scoreAway"])))
+                if read == shown != final:
+                    print(f"  {g}: final {final[0]}-{final[1]} in Games.csv, {shown[0]}-{shown[1]} by every basket", flush=True)
+                    final = shown
                 for side_flag, target in ((1, final[0]), (0, final[1])):
                     side_rows = [r for r in rows if int(r.home) == side_flag]
                     box_sum = sum(int(r.points) for r in side_rows)

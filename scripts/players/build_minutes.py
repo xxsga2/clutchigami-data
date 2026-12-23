@@ -77,6 +77,50 @@ def board(per: np.ndarray, sec: np.ndarray, sh: np.ndarray, sa: np.ndarray) -> t
     return out
 
 
+def repair_feed(sp: pd.DataFrame) -> pd.DataFrame:
+    """Two faults of the source, put right before anything is read. Three 2000-01 games pad the kind of play with spaces. Two
+    playoff games (49600063, 49700045) write the points still to come, so the board runs from the final score down to the last
+    basket; the score after a basket is then the final minus what the next basket shows. Clocks and quarters are right there."""
+    sp = sp.copy()
+    for c in ("actionType", "subType"):
+        sp[c] = sp[c].fillna("").str.strip()
+    h, a = sp["scoreHome"].fillna(0).to_numpy(dtype=float), sp["scoreAway"].fillna(0).to_numpy(dtype=float)
+    d = pd.DataFrame({"g": sp["g"].to_numpy(), "per": sp["period"].to_numpy(dtype=float), "sec": clock_secs(sp["clock"]), "t": h + a})
+    d = d[d["t"] > 0].sort_values(["g", "per", "sec"], ascending=[True, True, False], kind="stable")
+    ends = d.groupby("g")["t"].agg(["first", "last", "max"])
+    for g in ends.index[(ends["first"] == ends["max"]) & (ends["first"] > 100) & (ends["last"] < 10)]:
+        at = d.index[d["g"] == g].to_numpy()
+        at = at[np.argsort(-d.loc[at, "t"].to_numpy(), kind="stable")]
+        if len(set(d.loc[at, "t"])) < 50:
+            continue
+        # Rows of one total (a basket and its replay) share the score after it.
+        total = d.loc[at, "t"].to_numpy()
+        nh, na = h[at].copy(), a[at].copy()
+        for i in range(len(at)):
+            later = np.flatnonzero(total < total[i])
+            j = at[later[0]] if len(later) else None
+            nh[i], na[i] = h[at[0]] - (h[j] if j is not None else 0), a[at[0]] - (a[j] if j is not None else 0)
+        sp.iloc[at, sp.columns.get_loc("scoreHome")] = nh
+        sp.iloc[at, sp.columns.get_loc("scoreAway")] = na
+        print(f"  {g}: the source counts the score backwards; turned round", flush=True)
+    return sp
+
+
+def wrong_side(box: pd.DataFrame, sp: pd.DataFrame, games: pd.DataFrame) -> dict[tuple[str, int], int]:
+    """{(game, player): team id} for box-score rows under the wrong team: every play of the player (five or more) belongs to
+    the other team of that game. One row in the archive (Marciulionis, 29600070)."""
+    p = sp[(sp["teamId"] > 0) & (sp["personId"] > 0) & (sp["personId"] < 1_600_000_000)]
+    t = p.groupby(["g", "personId"])["teamId"].agg(["min", "max", "size"]).reset_index()
+    t = t[(t["min"] == t["max"]) & (t["size"] >= 5)]
+    m = box[["g", "personId", "tid"]].merge(t, on=["g", "personId"])
+    out = {}
+    for r in m[(m["tid"] > 0) & (m["tid"] != m["min"])].itertuples(index=False):
+        if r.g in games.index and int(r.min) in (int(games.at[r.g, "hometeamId"]), int(games.at[r.g, "awayteamId"])):
+            out[(r.g, int(r.personId))] = int(r.min)
+            print(f"  {r.g}: player {int(r.personId)} is listed under the wrong team; moved to {int(r.min)}", flush=True)
+    return out
+
+
 def read_second(folder: Path | None, yy: str) -> pd.DataFrame | None:
     """The second play-by-play source (Kaggle szymonjwiak/nba-play-by-play-data-1997-2023, pbp<season end year>.csv) in the
     column layout of the main feed's shards. Same games, ids and wording as the main feed's older seasons."""
@@ -90,13 +134,13 @@ def read_second(folder: Path | None, yy: str) -> pd.DataFrame | None:
     desc = d["desc"].fillna("").str.strip()
     kind = d["type"].fillna("").str.strip()
     kind = kind.mask((kind == "") & desc.str.contains(r"\bSTEAL \(\d+ STL\)"), "steal").mask((kind == "") & desc.str.contains(r"\bBLOCK \(\d+ BLK\)"), "block")
-    return pd.DataFrame({
+    return repair_feed(pd.DataFrame({
         "g": d["gameid"].astype(str).str[-8:].str.zfill(8), "period": pd.to_numeric(d["period"], errors="coerce"), "clock": d["clock"].fillna(""),
         "actionType": kind, "subType": d["subtype"].fillna("").str.strip(), "description": desc,
         "personId": pd.to_numeric(d["playerid"], errors="coerce"), "teamId": np.nan, "teamTricode": d["team"].fillna(""),
         "assistPersonId": np.nan, "stealPersonId": np.nan, "blockPersonId": np.nan, "shotResult": d["result"].fillna(""),
         "scoreHome": pd.to_numeric(d["h_pts"], errors="coerce"), "scoreAway": pd.to_numeric(d["a_pts"], errors="coerce"),
-        "orderNumber": np.nan, "actionNumber": np.arange(len(d), dtype=float)}).dropna(subset=["period"])
+        "orderNumber": np.nan, "actionNumber": np.arange(len(d), dtype=float)}).dropna(subset=["period"]).reset_index(drop=True))
 
 
 def with_second(sp: pd.DataFrame, second: pd.DataFrame | None) -> pd.DataFrame:
@@ -539,6 +583,9 @@ def main() -> None:
         if only and yy not in only:
             continue
         sp = pd.read_parquet(f, columns=["g", "period", "clock", "actionType", "subType", "description", "personId", "teamId", "scoreHome", "scoreAway", "orderNumber", "actionNumber"])
+        sp = repair_feed(sp)
+        for (g, p), t in wrong_side(box[box["g"].str[1:3] == yy], sp, games).items():
+            box.loc[(box["g"] == g) & (box["personId"] == p), "tid"] = t
         second = read_second(Path(args.extra) if args.extra else None, yy)
         sp = with_second(sp, second).sort_values(["g", "orderNumber", "actionNumber"], kind="stable")
         other = {} if second is None else {g: d for g, d in second.groupby("g")}

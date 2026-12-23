@@ -3,6 +3,7 @@ import gzip
 import json
 import os
 import re
+import sys
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
@@ -252,6 +253,7 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
     existing = load_existing_gz(out_gz_path)
 
     # Mevcut tüm 2026-27 kayıtlarını temizleyip doğrulanmış skor yönüyle yeniden üret
+    n_before = len(existing["games"])
     old_ids = {gid for gid in existing["games"].keys() if is_season_game(gid)}
     if old_ids:
         for gid in old_ids:
@@ -264,9 +266,10 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
 
     season_df = extract_2026_27_rows(parquet_path)
     if season_df.empty:
-        save_gz(out_gz_path, existing)
-        print("2026_27 sezonuna ait satır bulunamadı.", flush=True)
-        return
+        sys.exit("No 2026-27 rows in the source: the archive is kept as it is.")
+    missing = {"period", "clock", "scoreHome", "scoreAway", "description", "actionType"} - set(season_df.columns)
+    if missing:
+        sys.exit(f"Source columns missing: {sorted(missing)}. The archive is kept as it is.")
 
     new_games_added = 0
     new_moments_added = 0
@@ -301,6 +304,9 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
             continue
 
         meta = games_meta.get(game_id, {})
+        if meta.get("home_tri") not in TEAM_NICKNAMES or meta.get("away_tri") not in TEAM_NICKNAMES or pd.isna(meta.get("home_score")) or pd.isna(meta.get("away_score")):
+            print(f"left out until the source has teams and final score: {game_id}", flush=True)
+            continue
 
         gdf["sh_ff"] = pd.to_numeric(gdf["scoreHome"], errors="coerce").ffill().fillna(0)
         gdf["sa_ff"] = pd.to_numeric(gdf["scoreAway"], errors="coerce").ffill().fillna(0)
@@ -429,6 +435,8 @@ def build_2026_27(parquet_path: str, games_csv_path: str, player_csv_path: str, 
             })
             new_moments_added += 1
 
+    if len(existing["games"]) < n_before and os.environ.get("ALLOW_FEWER_GAMES") != "1":
+        sys.exit(f"{len(existing['games'])} games, {n_before} are published: the archive is kept as it is.")
     save_gz(out_gz_path, existing)
     print(f"Tamamlandı: +{new_games_added} yeni maç ({swapped_count} maçta ters skor düzeltildi), +{new_moments_added} yeni Q4 moment eklendi -> {out_gz_path}", flush=True)
 
