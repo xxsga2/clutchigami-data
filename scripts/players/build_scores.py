@@ -17,6 +17,8 @@ The score at a clock second s is the last triple whose sec >= s. Nothing is esti
 not give a plain, never-decreasing score in Q4 (jumps over 4 points between two rows, a decrease, or no score
 before the quarter) is counted from its made baskets instead, and used only when both teams' baskets add up to the known
 final score (count_game). Otherwise it is left out, and the site shows the verified margin and says why the score is missing.
+A line that does not reach the known final (the feed lost a point or its last minutes: 22400072, 22500029, 41900305) is read
+from the second source (--cross) when that one does reach it.
 
 --keep <folder with the published scores_*.json.gz> corrects those files instead of writing them anew: every entry stays as it
 is unless the baskets prove a missing or wrong one, or the same scores have a clock that came too late.
@@ -98,6 +100,11 @@ def basket_clocks(line: list[int], shots: dict) -> list[int]:
 def scores_of(row: list[int]) -> list[int]:
     """A Q4 line without its clocks."""
     return [v for i, v in enumerate(row) if i < 2 or (i - 2) % 3]
+
+
+def ends_right(row: list[int] | None, last: int, finals: list[tuple[float, float]]) -> bool:
+    """Does a Q4 line reach the known final (level before an overtime)? A feed that lost a point or its last minutes does not."""
+    return row is not None and (row[-2] == row[-1] if last > 4 else (float(row[-2]), float(row[-1])) in finals)
 
 
 def made_points(gp: pd.DataFrame) -> pd.DataFrame:
@@ -230,7 +237,7 @@ def main() -> None:
         if args.keep:
             with gzip.open(Path(args.keep) / f"scores_{season_id(int(yy))}.json.gz", "rt", encoding="utf-8") as fh:
                 kept = json.load(fh)
-        changes = {"added": [], "clock": [], "periods": []}
+        changes = {"added": [], "ends": [], "clock": [], "periods": []}
         total = 0
         box_final = box_scores(season_id(int(yy)))
         for g, gp in sp.groupby("g", sort=False):
@@ -243,12 +250,19 @@ def main() -> None:
             if row is None and alt is not None:
                 row = build_game(alt)
             known = [f for f in (finals.get(str(g)), box_final.get(str(g))) if f is not None]
+            if known and alt is not None and not ends_right(row, int(last), known):
+                whole = build_game(alt)
+                if ends_right(whole, int(last), known):
+                    row = whole
             counted = count_game(gp, teams.get(str(g)), known)
             if kept is not None:
                 old, old_ln = kept["games"].get(str(g)), kept["lines"].get(str(g))
                 if old is None and counted is not None:
                     old = counted[0]
                     changes["added"].append(str(g))
+                elif row is not None and known and not ends_right(old, int(last), known) and ends_right(row, int(last), known):
+                    old = row
+                    changes["ends"].append(str(g))
                 elif old is not None and row is not None and row != old and scores_of(row) == scores_of(old):
                     old = row
                     changes["clock"].append(str(g))
