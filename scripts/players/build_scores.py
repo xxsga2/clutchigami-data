@@ -63,6 +63,8 @@ def build_game(gp: pd.DataFrame) -> list[int] | None:
     if pre.empty or q4.empty:
         return None
     # A score stands from the first row that shows it; a later row (a replay review, a rebound typed in afterwards) can repeat it.
+    text = q4["description"].fillna("").str.strip()
+    shots = q4[text.str.contains(r"\(\d+ PTS\)") & ~text.str.startswith("MISS")].groupby(["scoreHome", "scoreAway"])["secs"].max().to_dict()
     q4 = q4.assign(secs=q4.groupby(["scoreHome", "scoreAway"])["secs"].transform("max"))
     base = pre.sort_values(["tot", "scoreHome"], kind="stable").iloc[-1]
     ch, ca, csec = float(base["scoreHome"]), float(base["scoreAway"]), 720
@@ -75,7 +77,22 @@ def build_game(gp: pd.DataFrame) -> list[int] | None:
             return None
         ch, ca, csec = h, a, s
         out += [s, int(h), int(a)]
-    return out
+    return basket_clocks(out, shots)
+
+
+def basket_clocks(line: list[int], shots: dict) -> list[int]:
+    """A made basket's own row says when its points were scored; another row can carry the new score under a wrong clock. The
+    basket's clock is taken when it lies between the scores around it, otherwise the feed contradicts itself and nothing changes."""
+    for _ in range(3):  # two wrong clocks next to each other: the second fits once the first is right
+        moved = False
+        for k in range(2, len(line), 3):
+            own = shots.get((line[k + 1], line[k + 2]))
+            before, after = line[k - 3] if k > 2 else 720, line[k + 3] if k + 3 < len(line) else 0
+            if own is not None and own != line[k] and after <= own <= before:
+                line[k], moved = int(own), True
+        if not moved:
+            break
+    return line
 
 
 def scores_of(row: list[int]) -> list[int]:
